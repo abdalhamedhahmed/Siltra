@@ -1,0 +1,126 @@
+name: Build Windows Installer
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test suite (Windows, Python 3.14)
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run tests (Qt offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest tests -v
+
+  build:
+    name: Build EXE and installer
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build frozen app and installer
+        shell: cmd
+        run: cmd /c "build.bat < nul"
+
+      - name: Verify outputs
+        shell: pwsh
+        run: |
+          $version = (Get-Content latest_version.txt -Raw).Trim()
+          if (!(Test-Path "dist\Slitra\Slitra.exe")) { throw "dist\Slitra\Slitra.exe is missing" }
+          $setup = "installer_output\SlitraSetup-$version.exe"
+          if (!(Test-Path $setup)) { throw "$setup is missing" }
+          Write-Host "Installer ready: $setup"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SlitraSetup-${{ github.sha }}
+          path: installer_output/SlitraSetup-*.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create update manifest (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = (Get-Content latest_version.txt -Raw).Trim()
+          if ($tag -ne "v$version") {
+            throw "Tag $tag does not match latest_version.txt ($version); bump the version first."
+          }
+          $setup = "installer_output\SlitraSetup-$version.exe"
+          if (!(Test-Path $setup)) { throw "$setup is missing" }
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $setup).Length
+          $manifest = [ordered]@{
+            version       = $version
+            installer_url = "https://github.com/${{ github.repository }}/releases/download/$tag/SlitraSetup-$version.exe"
+            sha256        = $hash
+            size_bytes    = $size
+            published_at  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            notes         = "Slitra ${version}: fixes and improvements. The app updates in place, backs up your data, and reopens automatically."
+          }
+          $manifest | ConvertTo-Json | Set-Content -Encoding utf8 update.json
+          Get-Content update.json
+
+      - name: Publish GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = (Get-Content latest_version.txt -Raw).Trim()
+          $readme = Get-Content README.md -Raw
+          $pattern = "(?ms)^### v" + [regex]::Escape($version) + "[ \t]*\r?\n(.*?)(?=^### v[ \t]|\z)"
+          $match = [regex]::Match($readme, $pattern)
+          if ($match.Success -and $match.Groups[1].Value.Trim()) {
+            $notes = $match.Groups[1].Value.Trim()
+          } else {
+            $notes = "Slitra ${version} release. Windows installer (64-bit)."
+          }
+          $notes | Set-Content -Encoding utf8 release_notes.md
+          Write-Host "Release notes:"; Get-Content release_notes.md
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "installer_output\SlitraSetup-$version.exe" update.json --clobber
+            gh release edit $tag --notes-file release_notes.md
+          } else {
+            gh release create $tag "installer_output\SlitraSetup-$version.exe" update.json `
+              --title "Slitra $version" `
+              --notes-file release_notes.md `
+              --latest
+          }

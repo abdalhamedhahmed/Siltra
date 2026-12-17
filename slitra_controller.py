@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-slitra_controller.py - Controller for Slitra v4.1.1 (ZAT AL-EMAD FACTORY)
+slitra_controller.py - Controller for Slitra v4.2.0 (ZAT AL-EMAD FACTORY)
 
 This module contains ALL calculation, export, and business logic.
 The window (slitra_window.py) is a pure UI - it emits signals and displays view models.
@@ -24,7 +24,10 @@ Rules this controller keeps:
 import sys
 import os
 import re
+import copy
 import json
+import math
+import tempfile
 import threading
 import time
 from datetime import date
@@ -38,12 +41,13 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 # Local imports
 from app_info import (
-    APP_NAME, APP_VERSION, UPDATE_CHECK_URL, UPDATE_CHECK_INTERVAL_HOURS, DEVELOPER_URL,
+    APP_NAME, APP_VERSION, UPDATE_CHECK_INTERVAL_HOURS, UPDATE_MANIFEST_URL,
     DEFAULT_MAX_SCRAP,
 )
 import core
 import reports
 import view_models
+import slitra_update
 from material_calc import MATERIAL_DENSITY
 from state import MemoryStore
 from slitra_db import SlitraDB, SlitraDBError
@@ -111,8 +115,24 @@ class CalculationWorker(QObject):
 
 
 class _UpdateSignal(QObject):
-    """Carries the 'newer version found' message from the checker thread to the GUI thread."""
-    found = Signal(str)
+    """Carries the 'newer version found' result from the checker thread to the GUI thread."""
+    available = Signal(object)
+
+
+class _UpdateDownloadSignal(QObject):
+    """Carries download progress/result from the update worker thread to the GUI thread."""
+    progress = Signal(int, int)     # downloaded bytes, total bytes
+    finished = Signal(str)          # verified installer path
+    failed = Signal(str)            # user-presentable error message
+    cancelled = Signal()
+
+
+def _safe_emit(signal, *args):
+    """Emit from a worker thread safely; ignore if the QObject was already destroyed."""
+    try:
+        signal.emit(*args)
+    except RuntimeError:
+        pass
 
 
 class SlitraController(QObject):
@@ -128,6 +148,7 @@ class SlitraController(QObject):
         self.current_vm = None
         self.calc_thread = None
         self.calc_worker = None
+        self._calc_params = None          # frozen snapshot that belongs to the running calculation
         self.is_calculating = False
         self._cancel_requested = False
         self._calc_started = 0.0
@@ -137,6 +158,11 @@ class SlitraController(QObject):
         self._shut_down = False
         self._update_notified = ""
         self._update_timer = None
+        self._updating = False
+        self._update_cancel = None
+        self._update_dialog = None
+        self._update_thread = None
+        self._download_signal = None
         self.memory = MemoryStore()
 
         # Database - Job Order persistence
@@ -160,54 +186,188 @@ class SlitraController(QObject):
         self._start_update_check()
 
     # ============================================================
-    # UPDATE CHECK (network work happens on a plain thread, never on the GUI thread)
+    # IN-APP UPDATE
+    # The network and disk work runs on plain worker threads; only the GUI thread touches widgets.
     # ============================================================
     def _start_update_check(self):
         self._update_signal = _UpdateSignal()
-        self._update_signal.found.connect(self._show_update_available)
+        self._update_signal.available.connect(self._show_update_available)
         QTimer.singleShot(3000, self._check_for_updates)
         self._update_timer = QTimer(self)
         self._update_timer.timeout.connect(self._check_for_updates)
         self._update_timer.start(UPDATE_CHECK_INTERVAL_HOURS * 60 * 60 * 1000)  # ms
 
     def _check_for_updates(self):
-        threading.Thread(target=self._fetch_latest_version, daemon=True).start()
+        if self._shut_down or self._updating:
+            return
+        threading.Thread(target=self._fetch_latest_version, daemon=True,
+                         name="SlitraUpdateCheck").start()
 
     def _fetch_latest_version(self):
-        """Runs on a worker thread: ask GitHub for the newest version number."""
-        import urllib.request
-
-        def parse_version(v):
-            try:
-                return tuple(int(x) for x in v.split('.'))
-            except Exception:
-                return (0, 0, 0)
-
+        """Runs on a worker thread: read the release manifest and report a newer version."""
         try:
-            req = urllib.request.Request(UPDATE_CHECK_URL, headers={'User-Agent': 'Slitra-Updater/1.0'})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                latest = resp.read().decode('utf-8').strip()
-            if latest and parse_version(latest) > parse_version(APP_VERSION):
-                self._update_signal.found.emit(latest)
+            info = slitra_update.check_for_update(APP_VERSION, UPDATE_MANIFEST_URL)
         except Exception:
-            pass        # no network, no problem
+            return      # offline or no manifest published yet: never disturb the user
+        if info is not None and not self._shut_down:
+            try:
+                self._update_signal.available.emit(info)
+            except RuntimeError:
+                pass
 
-    @Slot(str)
-    def _show_update_available(self, latest_version):
-        """Tell the user once per version."""
-        if latest_version == self._update_notified or self._shut_down:
+    @Slot(object)
+    def _show_update_available(self, info):
+        """In-app notification for a newer release, offered once per version per session."""
+        if info is None or self._shut_down or self._updating:
             return
-        self._update_notified = latest_version
+        if info.version == self._update_notified:
+            return
+        self._update_notified = info.version
+        if self._ask_update(info):
+            self._begin_update(info)
+
+    def _create_update_prompt(self, info):
+        """Build the in-app update notification; returns (message_box, update_button)."""
         msg = QMessageBox(self.window)
         msg.setIcon(QMessageBox.Icon.Information)
         msg.setWindowTitle("Update Available")
-        msg.setText("Slitra %s is available (you have %s)" % (latest_version, APP_VERSION))
-        msg.setInformativeText("Download at:\n%s" % DEVELOPER_URL)
-        msg.setStandardButtons(QMessageBox.StandardButton.Open | QMessageBox.StandardButton.Ignore)
-        msg.setDefaultButton(QMessageBox.StandardButton.Open)
-        if msg.exec() == QMessageBox.StandardButton.Open:
-            import webbrowser
-            webbrowser.open(DEVELOPER_URL)
+        msg.setText("Slitra %s is available (you have %s)." % (info.version, APP_VERSION))
+        lines = []
+        if info.notes:
+            lines.append(info.notes)
+        lines.append("Size: %.1f MB" % (info.size_bytes / 1048576.0))
+        lines.append("Slitra will download the update, install it, and reopen automatically.")
+        msg.setInformativeText("\n".join(lines))
+        update_btn = msg.addButton("Update Now", QMessageBox.ButtonRole.AcceptRole)
+        later_btn = msg.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        msg.setDefaultButton(update_btn)
+        msg.setEscapeButton(later_btn)
+        return msg, update_btn
+
+    def _ask_update(self, info) -> bool:
+        """Non-destructive prompt: Update Now starts the in-app download, Later dismisses it."""
+        msg, update_btn = self._create_update_prompt(info)
+        msg.exec()
+        return msg.clickedButton() is update_btn
+
+    def _begin_update(self, info):
+        """Show the progress dialog and start downloading the verified installer."""
+        if self._shut_down or self._updating:
+            return
+        from slitra_window import UpdateProgressDialog
+
+        self._updating = True
+        dlg = UpdateProgressDialog(self.window, info.version)
+        dlg.cancel_requested.connect(self._cancel_update)
+        dlg.show()
+        self._update_dialog = dlg
+
+        cancel = threading.Event()
+        self._update_cancel = cancel
+        sig = _UpdateDownloadSignal()
+        sig.progress.connect(self._on_update_progress)
+        sig.finished.connect(self._on_update_downloaded)
+        sig.failed.connect(self._on_update_failed)
+        sig.cancelled.connect(self._on_update_cancelled)
+        self._download_signal = sig
+
+        def work():
+            try:
+                path = slitra_update.download_installer(
+                    info,
+                    progress=lambda done, total: _safe_emit(sig.progress, done, total),
+                    cancel_event=cancel,
+                )
+            except slitra_update.UpdateCancelled:
+                _safe_emit(sig.cancelled)
+            except Exception as exc:
+                _safe_emit(sig.failed, str(exc) or exc.__class__.__name__)
+            else:
+                _safe_emit(sig.finished, path)
+
+        self._update_thread = threading.Thread(target=work, daemon=True,
+                                               name="SlitraUpdateDownload")
+        self._update_thread.start()
+
+    def _cancel_update(self):
+        if self._update_cancel is not None:
+            self._update_cancel.set()
+
+    def _finish_update_ui(self):
+        dlg = self._update_dialog
+        self._update_dialog = None
+        self._update_cancel = None
+        self._update_thread = None
+        if dlg is not None:
+            try:
+                dlg.finish_close()
+            except RuntimeError:
+                pass
+
+    @Slot(int, int)
+    def _on_update_progress(self, downloaded, total):
+        dlg = self._update_dialog
+        if dlg is not None:
+            try:
+                dlg.set_progress(downloaded, total)
+            except RuntimeError:
+                pass
+
+    @Slot(str)
+    def _on_update_downloaded(self, path):
+        if self._shut_down or not self._updating:
+            return
+        cancel = self._update_cancel
+        if cancel is not None and cancel.is_set():
+            self._on_update_cancelled()
+            return
+
+        dlg = self._update_dialog
+        if dlg is not None:
+            try:
+                dlg.set_installing()
+                QApplication.processEvents()
+            except RuntimeError:
+                pass
+
+        try:
+            slitra_update.launch_installer(path)
+        except Exception as exc:
+            self._on_update_failed(str(exc) or exc.__class__.__name__)
+            return
+
+        # Windows accepted the installer launch. Close the progress dialog; the installer
+        # closes this instance (/CLOSEAPPLICATIONS) and starts the new Slitra.exe afterwards.
+        self._finish_update_ui()
+        self._close_for_update()
+
+    def _close_for_update(self):
+        """Close the app so the installer can replace its files; installer.iss reopens it."""
+        self.window.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    @Slot(str)
+    def _on_update_failed(self, message):
+        self._finish_update_ui()
+        self._updating = False
+        if self._shut_down:
+            return
+        QMessageBox.critical(
+            self.window, "Update Failed",
+            "The update could not be installed.\n\n%s\n\n"
+            "Slitra will keep working normally. Please try again later." % message)
+
+    @Slot()
+    def _on_update_cancelled(self):
+        self._finish_update_ui()
+        self._updating = False
+        if not self._shut_down:
+            try:
+                self.window.set_status("Update cancelled")
+            except RuntimeError:
+                pass
 
     def _connect_signals(self):
         """Connect all window signals to controller slots."""
@@ -288,11 +448,15 @@ class SlitraController(QObject):
         if self.is_calculating:
             return
 
-        # Always read fresh params from the UI
-        params = self.window.left.get_all_params()
+        # Always read fresh params from the UI. The worker and the eventual view model both use
+        # THIS frozen snapshot; live edits made while the worker runs only update current_params
+        # and make the export guard refuse to export until the user presses Calculate again.
+        params = copy.deepcopy(self.window.left.get_all_params())
         self.current_params = params
+        self._calc_params = copy.deepcopy(params)
 
         if not self._validate_params(params):
+            self._calc_params = None
             return
 
         self.is_calculating = True
@@ -300,7 +464,7 @@ class SlitraController(QObject):
         self._calc_started = time.time()
         self.window.set_status("Calculating...")
 
-        self.calc_worker = CalculationWorker(params)
+        self.calc_worker = CalculationWorker(self._calc_params)
         self.calc_thread = QThread()
         self.calc_worker.moveToThread(self.calc_thread)
 
@@ -330,7 +494,9 @@ class SlitraController(QObject):
         if self.calc_thread is None:        # already cleaned up (error path)
             return
         cancelled = self._cancel_requested
+        calc_params = self._calc_params or copy.deepcopy(self.current_params)
         self._end_calc_thread()
+        self._calc_params = None
 
         if cancelled:
             # a cancelled search is incomplete: never show it as if it were the answer
@@ -344,11 +510,11 @@ class SlitraController(QObject):
             # keep the user's inputs; the Results table explains why and offers a fix
             self.all_combinations = []
             self.current_vm = None
-            self.window.right.apply(None, self.current_params)
+            self.window.right.apply(None, calc_params)
             self.window.set_status("No valid combinations found for these parameters")
             return
 
-        vm = self._build_view_model(results)
+        vm = self._build_view_model(results, calc_params)
         self.window.show_results(vm)                   # nothing is selected: "SELECT A FORMULA"
         # the results now live in the Results model (compact arrays): do not keep a second copy of
         # up to 1,000,000 dicts / tuples alive in the controller
@@ -368,12 +534,16 @@ class SlitraController(QObject):
     def on_calc_error(self, error: str):
         """Handle calculation error."""
         self._end_calc_thread()
+        self._calc_params = None
         self.window.set_status(f"Error: {error}")
         QMessageBox.critical(self.window, "Calculation Error", error)
 
     @Slot()
     def on_clear(self):
         """Clear all inputs and results."""
+        if self.calc_worker:
+            self._cancel_requested = True
+            self.calc_worker.cancel()
         self.window.left.set_state(None)
         self.window.show_empty()
         self.window.topbar.phase_combo.setCurrentIndex(0)
@@ -477,40 +647,64 @@ class SlitraController(QObject):
         self.window.set_status("Exporting Job Order...")
         QApplication.processEvents()
 
-        job_id, job_number, coil_codes = None, "", []
+        job_number, coil_codes = "", []
+        tmp_path = None
         try:
             if final:
                 prepared = self._prepare_final_coils(params)
                 if prepared is None:           # cancelled / refused: nothing was saved yet
                     self.window.set_status("Export cancelled")
                     return
-                consignment_id, used = prepared
+                used = prepared['coils']
                 coil_codes = [c['code'] for c in used]
-                job_id, job_number = self._create_final_job(params, combo, consignment_id, used)
+                expected_job_code = self.db.next_job_code()
+                report_data = self._report_data(combo, params, expected_job_code, PHASE_FINAL,
+                                                coil_codes, panel)
+                # Render the PDF to a private temp file first. Nothing is written to the database
+                # until the PDF is known to be good; the temp file is atomically moved into place
+                # inside the database transaction (publish callback), so a failed export rolls
+                # back the consignment, calculation and job together.
+                fd, tmp_path = tempfile.mkstemp(prefix=".slitra_export_", suffix=".pdf",
+                                                dir=os.path.dirname(os.path.abspath(filepath)))
+                os.close(fd)
+                reports.export_pdf(report_data, tmp_path, version=APP_VERSION)
+
+                def publish(code, codes):
+                    if code != expected_job_code or list(codes) != coil_codes:
+                        raise SlitraDBError("job data changed while exporting; please export again")
+                    os.replace(tmp_path, filepath)
+
+                res = panel.table.results
+                kwargs = dict(
+                    inputs=params, combos=res.n,
+                    lowest_scrap_mm=float(res.scrap[0]) if res.n else None,
+                    seconds=round(self.last_calc_seconds, 3),
+                    formula="Formula F%d" % combo['rank'],
+                    plan=self._job_plan(params, combo),
+                    notes=f"Consignment: {consignment}",
+                    expected_job_code=expected_job_code, publish=publish,
+                )
+                if prepared['new']:
+                    kwargs['new_consignment'] = prepared['new_consignment']
+                else:
+                    kwargs['consignment_id'] = prepared['consignment_id']
+                    kwargs['coil_kgs'] = {c['id']: c['kg'] for c in used}
+                _job_id, job_number, _cid, coil_codes = self.db.create_final_job(**kwargs)
             else:
                 coil_codes = ["%s-%d" % (consignment, i + 1) for i in range(params['coils'])]
-
-            report_data = reports.build_report_data(
-                combo, params,
-                job_number=job_number,
-                order_phase=PHASE_FINAL if final else "Initial Job Order",
-                coil_codes=coil_codes,
-                true_n=panel.table.results.n,
-                stopped_early=self.last_stopped_early,
-            )
-            try:
+                report_data = self._report_data(combo, params, "", "Initial Job Order",
+                                                coil_codes, panel)
                 reports.export_pdf(report_data, filepath, version=APP_VERSION)
-            except Exception:
-                if job_id is not None:         # the PDF is the point of a final order: do not leave an orphan plan
-                    try:
-                        self.db.cancel_job(job_id)
-                    except SlitraDBError:
-                        pass
-                raise
         except Exception as e:
             self.window.set_status(f"Export error: {e}")
             QMessageBox.critical(self.window, "Export Error", str(e))
             return
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
         if final:
             self.window.topbar.set_job(job_number)
@@ -524,10 +718,43 @@ class SlitraController(QObject):
                                     "Initial Job Order: no job number, nothing was saved. "
                                     "Switch to Final Job Order to save it and get a job number.")
 
-    def _prepare_final_coils(self, params: Dict[str, Any]):
-        """Decide which database coils this job order uses. Returns (consignment_id, [ {id, code, kg} ]) or None.
+    def _report_data(self, combo, params, job_number, phase, coil_codes, panel):
+        return reports.build_report_data(
+            combo, params,
+            job_number=job_number,
+            order_phase=phase,
+            coil_codes=coil_codes,
+            true_n=panel.table.results.n,
+            stopped_early=self.last_stopped_early,
+        )
 
-        New consignment name -> it is created from the entered weights.
+    @staticmethod
+    def _job_plan(params: Dict[str, Any], combo: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            'width': params['width'],
+            'sizes': params['sizes'],
+            'quantities': combo['qs'],
+            'scrap_mm': combo['scrap_mm'],
+            'total_strips': combo['total_strips'],
+            'total_width': combo['total_width'],
+            'material_type': params['material_type'],
+            'thickness': params['thickness'],
+            'theoretical_length_m': params['theoretical_length_m'],
+            'min_scrap': params['smin'],
+            'max_scrap': params['smax'],
+            'at_least_once': params['every'],
+            'coils': params['coils'],
+        }
+
+    def _prepare_final_coils(self, params: Dict[str, Any]):
+        """Decide which database coils this job order will use. NO database write happens here.
+
+        Returns a dict:
+          new=True  -> new_consignment for db.create_final_job(); coils are the future NAME-1..N
+          new=False -> consignment_id + existing coils {id, code, kg}
+        or None when the user cancels / the choice is refused.
+
+        New consignment name -> will be created atomically with the job from the entered weights.
         Existing name        -> its available coils are used (not the ones already in another planned job when
                                 possible), the job kg are the ENTERED weights, and the user confirms.
         Stock is never debited here."""
@@ -539,25 +766,34 @@ class SlitraController(QObject):
 
         cid = self.db.find_consignment(name)
         if cid is None:
-            coils = [dict(thickness_mm=thickness, width_mm=width, weight_kg=w, notes="Created from Job Order export")
+            specs = [dict(thickness_mm=thickness, width_mm=width, weight_kg=w, notes="Created from Job Order export")
                      for w in weights]
-            cid = self.db.add_consignment(name, coils, material=params['material_type'],
-                                          received_on=date.today().isoformat(),
-                                          notes="Created from Job Order export")
-            used = self.db.coils(cid)[:n]
-            return cid, [dict(id=c['id'], code=c['code'], kg=w) for c, w in zip(used, weights)]
+            return {
+                'new': True,
+                'consignment_id': None,
+                'coils': [dict(id=None, code="%s-%d" % (name, i + 1), kg=w) for i, w in enumerate(weights)],
+                'new_consignment': dict(
+                    name=name, coils=specs, supplier="", material=params['material_type'],
+                    received_on=date.today().isoformat(), notes="Created from Job Order export"),
+            }
 
         avail = self.db.coils(cid, only_available=True)
         planned = self.db.planned_jobs_for_coils([c['id'] for c in avail])
         bound = win.left.stock_binding()          # coils the user recalled from stock with "From stock..."
         if bound is not None and bound['consignment'].lower() == name.lower():
+            bound_ids = list(bound['ids'])
+            if len(bound_ids) != n or len(set(bound_ids)) != len(bound_ids):
+                QMessageBox.critical(win, "Coils Changed",
+                                     "This job needs %d coil(s), but %d were recalled from stock.\n"
+                                     "Use 'From stock...' again." % (n, len(bound_ids)))
+                return None
             by_id = {c['id']: c for c in avail}
-            gone = [code for i, code in zip(bound['ids'], bound['codes']) if i not in by_id]
+            gone = [code for i, code in zip(bound_ids, bound['codes']) if i not in by_id]
             if gone:
                 QMessageBox.critical(win, "Coil No Longer In Stock",
                                      "These recalled coils have no stock left: %s.\nUse 'From stock...' again." % ", ".join(gone))
                 return None
-            used = [by_id[i] for i in bound['ids']]
+            used = [by_id[i] for i in bound_ids]
         else:
             if len(avail) < n:
                 QMessageBox.critical(win, "Not Enough Coils",
@@ -593,40 +829,12 @@ class SlitraController(QObject):
                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, default)
         if answer != QMessageBox.StandardButton.Yes:
             return None
-        return cid, [dict(id=c['id'], code=c['code'], kg=w) for c, w in zip(used, weights)]
-
-    def _create_final_job(self, params: Dict[str, Any], combo: Dict[str, Any], consignment_id: int, used: List[Dict[str, Any]]):
-        """Save the calculation and the planned job. Returns (job_id, job_number)."""
-        res = self.window.right.table.results
-        calc_id = self.db.save_calculation(
-            inputs=params,
-            combos=res.n,
-            lowest_scrap_mm=float(res.scrap[0]) if res.n else None,
-            seconds=round(self.last_calc_seconds, 3),
-            consignment_id=consignment_id,
-        )
-        formula = f"Formula F{combo['rank']}"
-        plan_json = {
-            'width': params['width'],
-            'sizes': params['sizes'],
-            'quantities': combo['qs'],
-            'scrap_mm': combo['scrap_mm'],
-            'total_strips': combo['total_strips'],
-            'total_width': combo['total_width'],
-            'material_type': params['material_type'],
-            'thickness': params['thickness'],
-            'theoretical_length_m': params['theoretical_length_m'],
-            'min_scrap': params['smin'],
-            'max_scrap': params['smax'],
-            'at_least_once': params['every'],
-            'coils': params['coils'],
+        return {
+            'new': False,
+            'consignment_id': cid,
+            'coils': [dict(id=c['id'], code=c['code'], kg=w) for c, w in zip(used, weights)],
+            'new_consignment': None,
         }
-        job_id, job_number = self.db.create_job(
-            calc_id=calc_id, formula=formula, plan=plan_json,
-            coil_kgs={c['id']: c['kg'] for c in used},
-            notes=f"Consignment: {params['consignment'].strip()}")
-        self.db.set_selected_formula(calc_id, formula, plan_json)
-        return job_id, job_number
 
     # ============================================================
     # PRESETS
@@ -837,11 +1045,19 @@ class SlitraController(QObject):
                                 % ", ".join(str(i) for i in bad))
             return False
 
-        if params.get('width', 0) <= 0:
+        def finite(x):
+            try:
+                return math.isfinite(float(x))
+            except (TypeError, ValueError):
+                return False
+
+        width = params.get('width', 0)
+        if not finite(width) or width <= 0:
             QMessageBox.warning(self.window, "Missing Input", "Please enter a valid coil width")
             return False
 
-        if params.get('avg', 0) <= 0:
+        avg = params.get('avg', 0)
+        if not finite(avg) or avg <= 0:
             QMessageBox.warning(self.window, "Missing Input", "Please enter a valid average coil weight")
             return False
 
@@ -853,20 +1069,28 @@ class SlitraController(QObject):
             QMessageBox.warning(self.window, "Missing Input", f"Please enter weights for all {coils} coils")
             return False
 
-        if any(w <= 0 for w in weights[:coils]):
-            QMessageBox.warning(self.window, "Invalid Input", "All coil weights must be positive")
+        if any(not finite(w) or w <= 0 for w in weights[:coils]):
+            QMessageBox.warning(self.window, "Invalid Input", "All coil weights must be finite numbers above 0")
             return False
 
-        if params.get('smax', 30) < params.get('smin', 0):
+        smin, smax = params.get('smin', 0), params.get('smax', 30)
+        if not finite(smin) or not finite(smax):
+            QMessageBox.warning(self.window, "Invalid Input", "Scrap limits must be finite numbers")
+            return False
+
+        if smax < smin:
             QMessageBox.warning(self.window, "Invalid Input", "Max scrap must be >= min scrap")
             return False
 
-        if params.get('smax', 0) >= params['width']:
+        if smax >= width:
             QMessageBox.warning(self.window, "Invalid Input",
-                                "Max scrap must be less than the coil width (%s mm)." % view_models.fmt_mm(params['width']))
+                                "Max scrap must be less than the coil width (%s mm)." % view_models.fmt_mm(width))
             return False
 
         sizes = params['sizes']
+        if any(not finite(s) or s <= 0 for s in sizes):
+            QMessageBox.warning(self.window, "Invalid Strip Size", "All strip sizes must be finite numbers above 0")
+            return False
         if len(set(sizes)) != len(sizes):
             dup = sorted({view_models.fmt_mm(x) for x in sizes if sizes.count(x) > 1})
             QMessageBox.warning(self.window, "Duplicate Strip Size",
@@ -876,9 +1100,12 @@ class SlitraController(QObject):
 
         return True
 
-    def _build_view_model(self, results: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """View model for the Results panel (the first combination's numbers + all the rows)."""
-        p = self.current_params
+    def _build_view_model(self, results: List[Dict[str, Any]], params: Dict[str, Any]) -> Dict[str, Any]:
+        """View model for the Results panel (the first combination's numbers + all the rows).
+
+        ``params`` MUST be the snapshot the worker calculated with, never the live input panel.
+        """
+        p = params
         best = results[0]
         cfg = {
             'width': p['width'],
@@ -919,6 +1146,11 @@ class SlitraController(QObject):
         if self._update_timer is not None:
             self._update_timer.stop()
             self._update_timer = None
+        if self._update_cancel is not None:
+            self._update_cancel.set()
+        self._finish_update_ui()
+        self._download_signal = None
+        self._updating = False
         try:
             self.db.close()
         except Exception:

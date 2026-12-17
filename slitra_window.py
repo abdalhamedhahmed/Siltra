@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-slitra_window.py - Slitra v4.1.1 main window (ZAT AL-EMAD FACTORY)
+slitra_window.py - Slitra v4.2.0 main window (ZAT AL-EMAD FACTORY)
 
 This is the PRODUCTION window. It contains only the UI layout and widgets.
 All calculation, export, and business logic live in slitra_controller.py.
@@ -28,9 +28,9 @@ from PySide6.QtGui import (QBrush, QColor, QDoubleValidator, QFont,
                            QPixmap, QShortcut, QKeySequence)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter, QDialog,
                                QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-                               QLineEdit, QMainWindow, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate,
-                               QStyleOptionComboBox, QStylePainter, QTableWidget, QTableWidgetItem,
-                               QVBoxLayout, QWidget, QTableView, QMenu)
+                               QLineEdit, QMainWindow, QProgressBar, QPushButton, QSizePolicy, QStyle,
+                               QStyledItemDelegate, QStyleOptionComboBox, QStylePainter, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget, QTableView, QMenu)
 from array import array
 
 # Make 'slitra' importable as a top-level package regardless of CWD,
@@ -413,8 +413,8 @@ class ResultsModel(QAbstractTableModel):
 
     def set_pinned(self, src, on):
         (self.pinned.add if on else self.pinned.discard)(src)
-        if self.n:
-            self.dataChanged.emit(self.index(0, 0), self.index(self.n - 1, 0))
+        if self.shown:
+            self.dataChanged.emit(self.index(0, 0), self.index(self.shown - 1, 0))
 
     def plan_src(self, src):
         return self.scrap[src], tuple(a[src] for a in self.qty)
@@ -484,10 +484,13 @@ class ResultsModel(QAbstractTableModel):
             desc = not self.sort_desc
         else:
             desc = (1 <= col <= k) or col in (k + 1, k + 4)     # first click: most / largest first
+        # Sort only the rows the filter leaves visible. Sorting must never silently widen the
+        # table back to all combinations while the UI still reports "Filter ON".
+        base = list(self.visible) if self.visible is not None else list(range(self.n))
         if col == 0:
-            order = list(range(self.n))
+            order = base
             if desc:
-                order.reverse()
+                order = list(reversed(order))
         else:
             if col <= k:
                 arr, rev = self.qty[col - 1], desc
@@ -497,7 +500,7 @@ class ResultsModel(QAbstractTableModel):
                 arr, rev = self.scrap, desc
             else:
                 arr, rev = self.strips, desc
-            order = sorted(range(self.n), key=arr.__getitem__, reverse=rev)   # stable: ties keep rank order
+            order = sorted(base, key=arr.__getitem__, reverse=rev)   # stable: ties keep rank order
         self.beginResetModel()
         self.order = order
         self.sort_col = col
@@ -573,7 +576,7 @@ class ResultsView(QTableView):
             self.select_row(self.results.order.index(src))        # the chosen formula stays chosen
 
     def select_row(self, view_row):
-        n = self.results.n
+        n = self.results.shown
         if n == 0:
             return
         view_row = max(0, min(n - 1, view_row))
@@ -584,7 +587,7 @@ class ResultsView(QTableView):
 
     def keyPressEvent(self, e):
         key = e.key()
-        n = self.results.n
+        n = self.results.shown
         if n == 0:
             super().keyPressEvent(e)
             return
@@ -1991,8 +1994,10 @@ class InputPanel(QFrame):
         self._stock = None                                   # (re)bound at the end, after the form fields changed
         if sel["material"] in MATERIAL_DENSITY:
             self.material_combo.setCurrentText(sel["material"])
+            self.material_type = sel["material"]
         else:
             self.material_combo.set_value(None)
+            self.material_type = ""                           # set_value blocks signals: keep the panel's copy in sync
         self.consignment_edit.setText(sel["consignment"])    # after the material: the controller never overwrites it
         self.thickness_edit.setValue(sel["thickness"])
         self.width_edit.setText(fmt_mm(sel["width"]))
@@ -3060,6 +3065,96 @@ class JobOrdersDialog(QDialog):
         job = self._selected_job()
         if job is not None and job.get("status") == "planned":
             self.cancel_job_requested.emit(job["id"])
+
+
+# ---------------------------------------------------------------- update progress
+class UpdateProgressDialog(QDialog):
+    """Modal progress window shown while Slitra downloads and installs an update.
+
+    The controller drives it: set_progress() during the download, set_installing() right
+    before the silent installer is launched, finish_close() once it is done or failed.
+    """
+
+    cancel_requested = Signal()
+
+    def __init__(self, parent, version):
+        super().__init__(parent)
+        self._version = version
+        self._can_close = False
+        self._installing = False
+        self.setWindowTitle("Updating Slitra")
+        self.setModal(True)
+        self.setMinimumWidth(440)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(10)
+
+        self.title_label = QLabel("Downloading Slitra %s..." % version)
+        self.title_label.setFont(make_font(11, QFont.Weight.DemiBold))
+        self.title_label.setStyleSheet("color:%s;" % INK)
+        lay.addWidget(self.title_label)
+
+        self.detail_label = QLabel("Preparing download...")
+        self.detail_label.setStyleSheet("color:%s;" % MUTED)
+        lay.addWidget(self.detail_label)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(True)
+        self.progress.setFixedHeight(22)
+        self.progress.setStyleSheet(
+            "QProgressBar{border:1px solid %s;border-radius:3px;background:#FFFFFF;"
+            "text-align:center;color:%s;}"
+            "QProgressBar::chunk{background:%s;border-radius:2px;}" % (LINE, INK, BLUE))
+        lay.addWidget(self.progress)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.clicked.connect(self._on_cancel)
+        btns.addWidget(self.cancel_btn)
+        lay.addLayout(btns)
+
+    def _on_cancel(self):
+        if self._installing:
+            return
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setText("Cancelling...")
+        self.cancel_requested.emit()
+
+    def set_progress(self, downloaded, total):
+        if self._installing:
+            return
+        if total > 0:
+            pct = max(0, min(100, int(downloaded * 100 / total)))
+            self.progress.setRange(0, 100)
+            self.progress.setValue(pct)
+            self.detail_label.setText("%.1f / %.1f MB" % (downloaded / 1048576.0, total / 1048576.0))
+        else:
+            self.progress.setRange(0, 0)
+            self.detail_label.setText("%.1f MB downloaded" % (downloaded / 1048576.0))
+
+    def set_installing(self):
+        self._installing = True
+        self.title_label.setText("Installing Slitra %s..." % self._version)
+        self.detail_label.setText("Slitra will close, install the update and reopen automatically.")
+        self.progress.setRange(0, 0)       # busy bar while the installer runs
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setVisible(False)
+
+    def finish_close(self):
+        self._can_close = True
+        self.close()
+
+    def closeEvent(self, e):
+        if not self._can_close:
+            e.ignore()
+            return
+        super().closeEvent(e)
 
 
 # ---------------------------------------------------------------- main window

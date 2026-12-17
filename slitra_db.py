@@ -19,6 +19,7 @@ Usage:
     cid = db.add_consignment("HI", [dict(thickness_mm=2.0, width_mm=1260, weight_kg=10050), ...])   # HI-1, HI-2, ...
 """
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -46,7 +47,14 @@ def _now():
 
 
 def _r3(x):
-    return round(float(x) + 0.0, 3)
+    """Round a finite number to 3 decimals; reject NaN/inf/text instead of poisoning SQLite."""
+    try:
+        value = float(x)
+    except (TypeError, ValueError):
+        raise SlitraDBError("not a number: %r" % (x,))
+    if not math.isfinite(value):
+        raise SlitraDBError("number must be finite: %r" % (x,))
+    return round(value + 0.0, 3)
 
 
 SCHEMA = """
@@ -162,7 +170,8 @@ BEGIN SELECT RAISE(ABORT, 'a calculation''s inputs never change'); END;
 CREATE TRIGGER job_fixed BEFORE UPDATE ON jobs
 WHEN NEW.code IS NOT OLD.code OR NEW.created_at IS NOT OLD.created_at OR NEW.calc_id IS NOT OLD.calc_id
   OR NEW.formula IS NOT OLD.formula OR NEW.plan_json IS NOT OLD.plan_json
-  OR (OLD.status <> 'planned' AND NEW.status IS NOT OLD.status)
+  OR (OLD.status <> 'planned' AND (NEW.status IS NOT OLD.status OR NEW.notes IS NOT OLD.notes
+                                   OR NEW.done_at IS NOT OLD.done_at))
 BEGIN SELECT RAISE(ABORT, 'a job can only go from planned to done or cancelled'); END;
 """
 
@@ -180,7 +189,11 @@ class SlitraDB:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA busy_timeout=10000")
-        self._migrate()
+        try:
+            self._migrate()
+        except BaseException:
+            self.db.close()
+            raise
         self._auto = auto_backup
         if auto_backup:
             self._auto_backup()
@@ -192,9 +205,19 @@ class SlitraDB:
             existing = self.db.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
             if existing:
                 raise SlitraDBError("this file is not an empty or Slitra database")
-            self.db.executescript("BEGIN;" + SCHEMA + "COMMIT;")
-            self.db.execute("INSERT INTO meta VALUES('created_at', ?)", (_now(),))
-            self.db.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
+            # Schema, meta row and user_version are committed together: a crash can never leave
+            # tables behind with user_version=0 (which used to make the next start refuse the file).
+            script = (
+                "BEGIN IMMEDIATE;\n" + SCHEMA +
+                "\nINSERT INTO meta VALUES('created_at', '%s');\n" % _now().replace("'", "''") +
+                "PRAGMA user_version=%d;\nCOMMIT;" % SCHEMA_VERSION
+            )
+            try:
+                self.db.executescript(script)
+            except BaseException:
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
+                raise
             self.log("db", "database created (schema %d)" % SCHEMA_VERSION)
         elif version > SCHEMA_VERSION:
             raise SlitraDBError("this database is newer (%d) than this program (%d)" % (version, SCHEMA_VERSION))
@@ -242,13 +265,23 @@ class SlitraDB:
             n += 1
             dest = os.path.join(self.backup_dir, name.replace(".db", "_%d.db" % n))
         target = sqlite3.connect(dest)
+        ok = False
         try:
-            self.db.backup(target)
+            try:
+                self.db.backup(target)
+            finally:
+                target.close()
+            if not self.integrity_check(dest):
+                raise SlitraDBError("the backup failed its integrity check and was discarded")
+            ok = True
         finally:
-            target.close()
-        if not self.integrity_check(dest):
-            os.remove(dest)
-            raise SlitraDBError("the backup failed its integrity check and was discarded")
+            if not ok:
+                # Never leave a partial/unverified file behind: last_backup_age_hours() would
+                # count it as a fresh backup and suppress auto-backups for 24 hours.
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
         if self.mirror_dir:
             try:
                 os.makedirs(self.mirror_dir, exist_ok=True)
@@ -256,7 +289,8 @@ class SlitraDB:
             except OSError as e:
                 self.log("backup", "could not copy the backup to the mirror folder: %s" % e, level="warning")
         files = sorted(f for f in os.listdir(self.backup_dir) if f.startswith("slitra_") and f.endswith(".db"))
-        for old in files[:-self.keep_backups]:
+        keep = max(1, int(self.keep_backups))            # always keep at least the backup just written
+        for old in files[:-keep]:
             os.remove(os.path.join(self.backup_dir, old))
         self.log("backup", "backup written: %s" % os.path.basename(dest), {"reason": reason})
         return dest
@@ -278,7 +312,11 @@ class SlitraDB:
     @staticmethod
     def _check_coil(c):
         for k in ("thickness_mm", "width_mm", "weight_kg"):
-            if k not in c or float(c[k]) <= 0:
+            try:
+                value = float(c[k])
+            except (KeyError, TypeError, ValueError):
+                raise SlitraDBError("every coil needs a thickness, a width and a weight above 0 (%s)" % k)
+            if not math.isfinite(value) or value <= 0:
                 raise SlitraDBError("every coil needs a thickness, a width and a weight above 0 (%s)" % k)
 
     def add_consignment(self, name, coils, supplier="", material="", received_on="", notes=""):
@@ -299,7 +337,7 @@ class SlitraDB:
                 raise DuplicateName("a consignment named '%s' already exists" % name)
             cid = cur.lastrowid
             self._insert_coils(cid, name, 0, coils)
-        self.log("inventory", "consignment %s received with %d coils" % (name, len(coils)), {"consignment": name})
+            self.log("inventory", "consignment %s received with %d coils" % (name, len(coils)), {"consignment": name})
         return cid
 
     def add_coils(self, consignment_id, coils):
@@ -312,7 +350,7 @@ class SlitraDB:
         with self._tx():
             last = self.db.execute("SELECT COALESCE(MAX(seq),0) FROM coils WHERE consignment_id=?", (consignment_id,)).fetchone()[0]
             codes = self._insert_coils(consignment_id, row["name"], last, coils)
-        self.log("inventory", "%d coils added to %s" % (len(codes), row["name"]), {"codes": codes})
+            self.log("inventory", "%d coils added to %s" % (len(codes), row["name"]), {"codes": codes})
         return codes
 
     def _insert_coils(self, cid, name, last_seq, coils):
@@ -433,29 +471,29 @@ class SlitraDB:
             out.append(d)
         return out
 
+    CREDIT_KINDS = ("return", "adjust")
+    DEBIT_KINDS = ("job", "adjust")
+
     def credit_coils(self, coil_kgs, note="", kind="return"):
         """Put stock back on several coils at once (coil_id -> kg), all or nothing. A coil can never hold more than
         the weight it was received with."""
-        if kind not in ("return", "adjust"):
-            raise SlitraDBError("unknown ledger kind: %r" % (kind,))
+        if kind not in self.CREDIT_KINDS:
+            raise SlitraDBError("unknown credit kind: %r" % (kind,))
         items = [(cid, _r3(kg)) for cid, kg in coil_kgs.items()]
         if not items:
             raise SlitraDBError("nothing to return")
+        for _cid, kg in items:
+            if kg <= 0:
+                raise SlitraDBError("a return must be above 0 kg")
         with self._tx():
             for cid, kg in items:
-                if kg <= 0:
-                    raise SlitraDBError("a return must be above 0 kg")
-                self._require_coil(cid)
-                row = self.db.execute("SELECT code, weight_kg FROM coils WHERE id=?", (cid,)).fetchone()
-                if self.remaining(cid) + kg > row["weight_kg"] + 0.0005:
-                    raise SlitraDBError("%s would hold more than the %.3f kg it was received with" % (row["code"], row["weight_kg"]))
-                self.db.execute("INSERT INTO ledger(ts,coil_id,kind,kg,job_id,note) VALUES(?,?,?,?,?,?)",
-                                (_now(), cid, kind, kg, None, note))
-        self.log("inventory", "return of %d coil(s): %.3f kg" % (len(items), sum(k for _c, k in items)), {"note": note})
+                self._credit_inside(cid, kg, note, kind, None)
+            self.log("inventory", "credit of %d coil(s): %.3f kg" % (len(items), sum(k for _c, k in items)), {"note": note})
 
     def archive_consignment(self, consignment_id, archived=True):
-        self.db.execute("UPDATE consignments SET archived=? WHERE id=?", (1 if archived else 0, consignment_id))
-        self.log("inventory", "consignment %d %s" % (consignment_id, "archived" if archived else "restored"))
+        with self._tx():
+            self.db.execute("UPDATE consignments SET archived=? WHERE id=?", (1 if archived else 0, consignment_id))
+            self.log("inventory", "consignment %d %s" % (consignment_id, "archived" if archived else "restored"))
 
     def next_consignment_code(self, material):
         """Return next available consignment name for material.
@@ -487,29 +525,30 @@ class SlitraDB:
 
     # ------------------------------------------------------------------ stock movements
     def credit(self, coil_id, kg, note="", kind="adjust", job_id=None):
+        if kind not in self.CREDIT_KINDS:
+            raise SlitraDBError("unknown credit kind: %r" % (kind,))
         kg = _r3(kg)
         if kg <= 0:
             raise SlitraDBError("a credit must be above 0 kg")
         with self._tx():
-            self._require_coil(coil_id)
-            self.db.execute("INSERT INTO ledger(ts,coil_id,kind,kg,job_id,note) VALUES(?,?,?,?,?,?)",
-                            (_now(), coil_id, kind, kg, job_id, note))
-        self.log("inventory", "credit %.3f kg to coil %d" % (kg, coil_id), {"note": note})
+            self._credit_inside(coil_id, kg, note, kind, job_id)
+            self.log("inventory", "credit %.3f kg to coil %d" % (kg, coil_id), {"note": note})
 
     def debit(self, coil_id, kg, note="", kind="adjust", job_id=None):
+        if kind not in self.DEBIT_KINDS:
+            raise SlitraDBError("unknown debit kind: %r" % (kind,))
         kg = _r3(kg)
         if kg <= 0:
             raise SlitraDBError("a debit must be above 0 kg")
         with self._tx():
             self._require_coil(coil_id)
             self._debit_inside(coil_id, kg, note, kind, job_id)
-        self.log("inventory", "debit %.3f kg from coil %d" % (kg, coil_id), {"note": note})
+            self.log("inventory", "debit %.3f kg from coil %d" % (kg, coil_id), {"note": note})
 
     def withdraw_coils(self, coil_kgs, note="", kind="adjust"):
-        """Take stock out of several coils at once (coil_id -> kg), all or nothing.
-        Only a ledger kind the CHECK constraint allows can be used."""
-        if kind not in ("job", "adjust", "return"):
-            raise SlitraDBError("unknown ledger kind: %r" % (kind,))
+        """Take stock out of several coils at once (coil_id -> kg), all or nothing."""
+        if kind not in self.DEBIT_KINDS:
+            raise SlitraDBError("unknown withdrawal kind: %r" % (kind,))
         items = [(cid, _r3(kg)) for cid, kg in coil_kgs.items()]
         if not items:
             raise SlitraDBError("nothing to withdraw")
@@ -520,13 +559,26 @@ class SlitraDB:
             for cid, kg in items:
                 self._require_coil(cid)
                 self._debit_inside(cid, kg, note, kind, None)
-        self.log("inventory", "withdrawal of %d coil(s): %.3f kg" % (len(items), sum(k for _c, k in items)), {"note": note})
+            self.log("inventory", "withdrawal of %d coil(s): %.3f kg" % (len(items), sum(k for _c, k in items)), {"note": note})
 
     def _require_coil(self, coil_id):
         if self.db.execute("SELECT 1 FROM coils WHERE id=?", (coil_id,)).fetchone() is None:
             raise SlitraDBError("unknown coil")
 
+    def _credit_inside(self, coil_id, kg, note, kind, job_id):
+        """Single guarded credit path: no coil may ever exceed the weight it was received with."""
+        if kind not in self.CREDIT_KINDS:
+            raise SlitraDBError("unknown credit kind: %r" % (kind,))
+        self._require_coil(coil_id)
+        row = self.db.execute("SELECT code, weight_kg FROM coils WHERE id=?", (coil_id,)).fetchone()
+        if self.remaining(coil_id) + kg > row["weight_kg"] + 0.0005:
+            raise SlitraDBError("%s would hold more than the %.3f kg it was received with" % (row["code"], row["weight_kg"]))
+        self.db.execute("INSERT INTO ledger(ts,coil_id,kind,kg,job_id,note) VALUES(?,?,?,?,?,?)",
+                        (_now(), coil_id, kind, kg, job_id, note))
+
     def _debit_inside(self, coil_id, kg, note, kind, job_id):
+        if kind not in self.DEBIT_KINDS:
+            raise SlitraDBError("unknown debit kind: %r" % (kind,))
         left = self.remaining(coil_id)
         if kg > left + 0.0005:
             code = self.db.execute("SELECT code FROM coils WHERE id=?", (coil_id,)).fetchone()["code"]
@@ -548,16 +600,45 @@ class SlitraDB:
         return [dict(r) for r in self.db.execute(q, args)]
 
     # ------------------------------------------------------------------ calculations (every one is kept)
-    def save_calculation(self, inputs, combos, lowest_scrap_mm=None, seconds=None, consignment_id=None):
+    @staticmethod
+    def _json_text(value, label):
+        try:
+            return json.dumps(value, sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError) as e:
+            raise SlitraDBError("%s is not valid JSON: %s" % (label, e))
+
+    def _insert_calculation_inside(self, inputs, combos, lowest_scrap_mm, seconds, consignment_id):
+        try:
+            combos = int(combos)
+        except (TypeError, ValueError):
+            raise SlitraDBError("combos must be a whole number")
+        if combos < 0:
+            raise SlitraDBError("combos cannot be negative")
+        lowest = None if lowest_scrap_mm is None else _r3(lowest_scrap_mm)
+        secs = None
+        if seconds is not None:
+            try:
+                secs = float(seconds)
+            except (TypeError, ValueError):
+                raise SlitraDBError("seconds must be a number")
+            if not math.isfinite(secs) or secs < 0:
+                raise SlitraDBError("seconds must be a finite number >= 0")
         cur = self.db.execute(
             "INSERT INTO calculations(ts,inputs_json,combos,lowest_scrap_mm,seconds,consignment_id) VALUES(?,?,?,?,?,?)",
-            (_now(), json.dumps(inputs, sort_keys=True, ensure_ascii=False), int(combos), lowest_scrap_mm, seconds, consignment_id))
-        self.log("calculation", "calculation %d: %s combinations" % (cur.lastrowid, "{:,}".format(int(combos))), {"calc": cur.lastrowid})
+            (_now(), self._json_text(inputs, "inputs"), combos, lowest, secs, consignment_id))
+        self.log("calculation", "calculation %d: %s combinations" % (cur.lastrowid, "{:,}".format(combos)), {"calc": cur.lastrowid})
         return cur.lastrowid
 
+    def save_calculation(self, inputs, combos, lowest_scrap_mm=None, seconds=None, consignment_id=None):
+        with self._tx():
+            return self._insert_calculation_inside(inputs, combos, lowest_scrap_mm, seconds, consignment_id)
+
     def set_selected_formula(self, calc_id, formula, plan):
-        self.db.execute("UPDATE calculations SET selected_formula=?, selected_json=? WHERE id=?",
-                        (formula, json.dumps(plan, sort_keys=True, ensure_ascii=False), calc_id))
+        with self._tx():
+            cur = self.db.execute("UPDATE calculations SET selected_formula=?, selected_json=? WHERE id=?",
+                                  (formula, self._json_text(plan, "plan"), calc_id))
+            if cur.rowcount != 1:
+                raise SlitraDBError("unknown calculation")
 
     def calculations(self, limit=50, search=""):
         q = "SELECT * FROM calculations"
@@ -576,27 +657,124 @@ class SlitraDB:
 
     # ------------------------------------------------------------------ job orders
     def next_job_code(self):
-        """The next job number (JO-YYYY-NNNN) without creating anything."""
+        """The next job number (JO-YYYY-NNNN) without creating anything. Hand-typed non-numeric
+        codes that happen to match JO-YYYY-* are ignored instead of breaking job creation."""
         year = datetime.now().year
-        last = self.db.execute("SELECT code FROM jobs WHERE code LIKE ? ORDER BY id DESC LIMIT 1", ("JO-%d-%%" % year,)).fetchone()
-        n = int(last["code"].rsplit("-", 1)[1]) + 1 if last else 1
-        return "JO-%d-%04d" % (year, n)
+        rows = self.db.execute("SELECT code FROM jobs WHERE code LIKE ?", ("JO-%d-%%" % year,)).fetchall()
+        nums = []
+        for row in rows:
+            suffix = row["code"].rsplit("-", 1)[1]
+            if suffix.isdigit():
+                nums.append(int(suffix))
+        return "JO-%d-%04d" % (year, max(nums, default=0) + 1)
+
+    @staticmethod
+    def _coil_kg_items(coil_kgs):
+        if not coil_kgs or not isinstance(coil_kgs, dict):
+            raise SlitraDBError("a job needs at least one coil")
+        items = []
+        for coil_id, kg in coil_kgs.items():
+            value = _r3(kg)
+            if value <= 0:
+                raise SlitraDBError("job coil weights must be above 0 kg")
+            items.append((coil_id, value))
+        return items
+
+    def _plan_text(self, formula, plan):
+        if not isinstance(formula, str) or not formula.strip():
+            raise SlitraDBError("a job needs a formula name")
+        return self._json_text(plan, "plan")
 
     def create_job(self, calc_id, formula, plan, coil_kgs, notes=""):
         """A planned job order: the chosen formula and the coils (id -> kg) it will use. Stock is NOT touched yet."""
-        if not coil_kgs:
-            raise SlitraDBError("a job needs at least one coil")
+        items = self._coil_kg_items(coil_kgs)
+        plan_json = self._plan_text(formula, plan)
         with self._tx():
+            if self.db.execute("SELECT 1 FROM calculations WHERE id=?", (calc_id,)).fetchone() is None:
+                raise SlitraDBError("unknown calculation")
             code = self.next_job_code()
             cur = self.db.execute(
                 "INSERT INTO jobs(code,created_at,status,calc_id,formula,plan_json,notes) VALUES(?,?,?,?,?,?,?)",
-                (code, _now(), "planned", calc_id, formula, json.dumps(plan, sort_keys=True, ensure_ascii=False), notes))
+                (code, _now(), "planned", calc_id, formula, plan_json, notes))
             jid = cur.lastrowid
-            for coil_id, kg in coil_kgs.items():
+            for coil_id, kg in items:
                 self._require_coil(coil_id)
-                self.db.execute("INSERT INTO job_coils(job_id,coil_id,kg) VALUES(?,?,?)", (jid, coil_id, _r3(kg)))
-        self.log("job", "job %s planned with formula %s" % (code, formula), {"job": code})
+                self.db.execute("INSERT INTO job_coils(job_id,coil_id,kg) VALUES(?,?,?)", (jid, coil_id, kg))
+            self.log("job", "job %s planned with formula %s" % (code, formula), {"job": code})
         return jid, code
+
+    def create_final_job(self, *, inputs, combos, lowest_scrap_mm, seconds, formula, plan,
+                         coil_kgs=None, notes="", consignment_id=None, new_consignment=None,
+                         expected_job_code=None, publish=None):
+        """Create the consignment (if new), calculation, planned job, selected formula and their logs
+        in ONE transaction. ``publish(job_code, coil_codes)`` runs inside that transaction, just
+        before COMMIT: if it raises (for example PDF export fails), every database write is rolled
+        back. Returns ``(job_id, job_code, consignment_id, coil_codes)``.
+
+        * existing consignment: pass ``consignment_id`` and ``coil_kgs={coil_id: kg}``.
+        * new consignment: pass ``new_consignment=dict(name=..., coils=[...], supplier=..., material=...,
+          received_on=..., notes=...)``; all of its coils are used.
+        """
+        plan_json = self._plan_text(formula, plan)
+        existing_items = None
+        if new_consignment is None:
+            if consignment_id is None:
+                raise SlitraDBError("a final job needs a consignment")
+            existing_items = self._coil_kg_items(coil_kgs)
+        else:
+            name = (new_consignment.get("name") or "").strip()
+            coils = new_consignment.get("coils") or []
+            if not name:
+                raise SlitraDBError("the consignment needs a name")
+            if not coils:
+                raise SlitraDBError("a consignment needs at least one coil")
+            for c in coils:
+                self._check_coil(c)
+
+        with self._tx():
+            if new_consignment is not None:
+                try:
+                    cur = self.db.execute(
+                        "INSERT INTO consignments(name,supplier,material,received_on,notes,created_at) VALUES(?,?,?,?,?,?)",
+                        (name, new_consignment.get("supplier", ""), new_consignment.get("material", ""),
+                         new_consignment.get("received_on", ""), new_consignment.get("notes", ""), _now()))
+                except sqlite3.IntegrityError:
+                    raise DuplicateName("a consignment named '%s' already exists" % name)
+                cid = cur.lastrowid
+                self._insert_coils(cid, name, 0, coils)
+                rows = self.db.execute("SELECT id, code FROM coils WHERE consignment_id=? ORDER BY seq", (cid,)).fetchall()
+                pairs = [(r["id"], r["code"], _r3(c["weight_kg"])) for r, c in zip(rows, coils)]
+                self.log("inventory", "consignment %s received with %d coils" % (name, len(coils)), {"consignment": name})
+            else:
+                cid = consignment_id
+                if self.db.execute("SELECT 1 FROM consignments WHERE id=?", (cid,)).fetchone() is None:
+                    raise SlitraDBError("unknown consignment")
+                pairs = []
+                for coil_id, kg in existing_items:
+                    row = self.db.execute("SELECT code, consignment_id FROM coils WHERE id=?", (coil_id,)).fetchone()
+                    if row is None:
+                        raise SlitraDBError("unknown coil")
+                    if row["consignment_id"] != cid:
+                        raise SlitraDBError("coil %s does not belong to this consignment" % row["code"])
+                    pairs.append((coil_id, row["code"], kg))
+
+            calc_id = self._insert_calculation_inside(inputs, combos, lowest_scrap_mm, seconds, cid)
+            code = self.next_job_code()
+            if expected_job_code is not None and code != expected_job_code:
+                raise SlitraDBError("the next job number changed to %s while exporting; please export again" % code)
+            cur = self.db.execute(
+                "INSERT INTO jobs(code,created_at,status,calc_id,formula,plan_json,notes) VALUES(?,?,?,?,?,?,?)",
+                (code, _now(), "planned", calc_id, formula, plan_json, notes))
+            jid = cur.lastrowid
+            for coil_id, _coil_code, kg in pairs:
+                self.db.execute("INSERT INTO job_coils(job_id,coil_id,kg) VALUES(?,?,?)", (jid, coil_id, kg))
+            self.db.execute("UPDATE calculations SET selected_formula=?, selected_json=? WHERE id=?",
+                            (formula, plan_json, calc_id))
+            self.log("job", "job %s planned with formula %s" % (code, formula), {"job": code})
+            coil_codes = [coil_code for _id, coil_code, _kg in pairs]
+            if publish is not None:
+                publish(code, coil_codes)       # raises -> _tx rolls back consignment/calculation/job
+        return jid, code, cid, coil_codes
 
     def complete_job(self, job_id):
         """The job is done: every coil is debited by the weight it used, all or nothing."""
@@ -609,7 +787,7 @@ class SlitraDB:
             for r in self.db.execute("SELECT coil_id, kg FROM job_coils WHERE job_id=?", (job_id,)).fetchall():
                 self._debit_inside(r["coil_id"], r["kg"], "job %s" % job["code"], "job", job_id)
             self.db.execute("UPDATE jobs SET status='done', done_at=? WHERE id=?", (_now(), job_id))
-        self.log("job", "job %s completed: stock debited" % job["code"], {"job": job["code"]})
+            self.log("job", "job %s completed: stock debited" % job["code"], {"job": job["code"]})
 
     def cancel_job(self, job_id):
         with self._tx():
@@ -619,7 +797,7 @@ class SlitraDB:
             if job["status"] != "planned":
                 raise SlitraDBError("only a planned job can be cancelled (job %s is %s); use an adjustment" % (job["code"], job["status"]))
             self.db.execute("UPDATE jobs SET status='cancelled' WHERE id=?", (job_id,))
-        self.log("job", "job %s cancelled" % job["code"], {"job": job["code"]})
+            self.log("job", "job %s cancelled" % job["code"], {"job": job["code"]})
 
     def jobs(self, status=None, limit=None):
         q = "SELECT * FROM jobs" + (" WHERE status=?" if status else "") + " ORDER BY id DESC" + (" LIMIT %d" % int(limit) if limit else "")

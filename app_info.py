@@ -1,10 +1,10 @@
 """
-Slitra - Coil Slitting Optimizer v4.1.1
+Slitra - Coil Slitting Optimizer v4.2.0
 ZAT AL-EMAD FACTORY
 """
 
 APP_NAME = "Slitra"
-APP_VERSION = "4.1.1"
+APP_VERSION = "4.2.0"
 FACTORY_NAME = "ZAT AL-EMAD FACTORY"
 
 # Developer / publisher info
@@ -13,8 +13,9 @@ DEVELOPER_URL = "https://github.com/abdalhamedhahmed/Siltra"
 COPYRIGHT_YEAR = "2026"
 COPYRIGHT_HOLDER = "Abdalhamed H. Ahmed"
 
-# Auto-update check
-UPDATE_CHECK_URL = "https://raw.githubusercontent.com/abdalhamedhahmed/Siltra/main/latest_version.txt"
+# In-app update: the release workflow publishes update.json plus SlitraSetup-<version>.exe
+# on every v* tag; this URL always resolves to the newest published release's manifest.
+UPDATE_MANIFEST_URL = "https://github.com/abdalhamedhahmed/Siltra/releases/latest/download/update.json"
 UPDATE_CHECK_INTERVAL_HOURS = 24
 
 # Calculation parameters

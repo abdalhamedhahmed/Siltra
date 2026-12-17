@@ -5,7 +5,7 @@
 <h1 align="center">Slitra — Coil Slitting Optimizer</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-4.1.1-blue" alt="Version 4.1.1">
+  <img src="https://img.shields.io/badge/version-4.2.0-blue" alt="Version 4.2.0">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%2064--bit-lightgrey" alt="Platform: Windows 10/11 64-bit">
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python 3.11+">
   <img src="https://github.com/abdalhamedhahmed/Siltra/actions/workflows/build-installer.yml/badge.svg" alt="Build Windows Installer">
@@ -27,7 +27,7 @@
 - [Building the Windows Installer](#building-the-windows-installer)
 - [Project Structure](#project-structure)
 - [Tech Stack](#tech-stack)
-- [Auto-Update Check](#auto-update-check)
+- [In-App Updates](#in-app-updates)
 - [Release Notes](#release-notes)
 - [Copyright](#copyright)
 
@@ -90,7 +90,7 @@
 
 ## Installation
 
-1. Download **`SlitraSetup-4.1.1.exe`** from the [Releases](../../releases) page.
+1. Download **`SlitraSetup-4.2.0.exe`** from the [Releases](../../releases) page.
 2. Run the installer. Windows will ask for administrator permission.
 3. Launch **Slitra** from the Start Menu or the desktop shortcut.
 
@@ -180,8 +180,8 @@ The test suite runs the real window and controller against temporary databases (
 .venv\Scripts\python -m pytest tests\ -v
 ```
 
-- **43 tests** cover the calculation engine, input rules, export guards, PDF generation, job orders, inventory/stock transactions, the results model and the UI flows.
-- **3 PDF content tests require Poppler's `pdftotext` and `pdfinfo` on `PATH`.** Without them those 3 tests fail with `FileNotFoundError`; the GitHub Actions workflow skips them for the same reason.
+- **110 tests** cover the calculation engine, input rules, export guards, PDF generation, job orders, inventory/stock transactions, the results model, the in-app updater and the UI flows.
+- **3 PDF content tests require Poppler's `pdftotext` and `pdfinfo` on `PATH`.** They are skipped automatically when those tools are missing (the GitHub Actions workflow skips them for the same reason).
 
 ---
 
@@ -208,9 +208,9 @@ The script:
 | Output | Path |
 | --- | --- |
 | Frozen application | `dist\Slitra\Slitra.exe` |
-| Windows installer | `installer_output\SlitraSetup-4.1.1.exe` |
+| Windows installer | `installer_output\SlitraSetup-4.2.0.exe` |
 
-The GitHub Actions workflow **Build Windows Installer** (`.github/workflows/build-installer.yml`) runs the tests, builds the EXE and installer on `windows-latest`, and uploads the installer as an artifact on pushes to `main`, tags `v*`, and manual runs.
+The GitHub Actions workflow **Build Windows Installer** (`.github/workflows/build-installer.yml`) runs the tests, builds the EXE and installer on `windows-latest`, and uploads the installer as an artifact on pushes to `main`, tags `v*`, and manual runs. On a `v*` tag it also creates `update.json` (version, installer URL, SHA-256, size) and publishes a GitHub Release with the installer and `update.json` — that release is what the in-app updater reads. The release changelog comes from the matching `### v<version>` section of this README.
 
 See [`BUILD.txt`](BUILD.txt) for the full build and installer safety rules.
 
@@ -221,7 +221,8 @@ See [`BUILD.txt`](BUILD.txt) for the full build and installer safety rules.
 | File | Responsibility |
 | --- | --- |
 | `launcher.py` | Frozen EXE entry point: AppUserModelID, icon, stdout/stderr and unhandled exceptions redirected to `%LOCALAPPDATA%\Slitra\slitra.log`. |
-| `slitra_controller.py` | Controller: connects window signals to logic, runs calculations on a worker thread, validates inputs, handles export, presets, job orders, inventory and the update check. |
+| `slitra_controller.py` | Controller: connects window signals to logic, runs calculations on a worker thread, validates inputs, handles export, presets, job orders, inventory and the in-app updater. |
+| `slitra_update.py` | In-app update logic (no Qt): version parsing, release manifest validation, verified installer download (SHA-256), and elevated installer launch. This module has no widget dependencies. |
 | `slitra_window.py` | Pure UI: main window, input panel, results panel/table model, dialogs (coil weights, filter, compare, shortcuts, job orders), widgets, palette. |
 | `slitra_inventory.py` | Inventory window (Stock / Receive / Withdraw–Return tabs) and the *Recall from Stock* dialog. |
 | `core.py` | Calculation engine: combination search, validation, theoretical length. |
@@ -231,11 +232,11 @@ See [`BUILD.txt`](BUILD.txt) for the full build and installer safety rules.
 | `slitra_db.py` | SQLite data layer: schema, safety triggers, consignments/coils, stock ledger, calculations, jobs, events, backups. |
 | `reports.py` | Builds the report data and hands it to the PDF renderer. |
 | `job_order_pdf.py` | ReportLab canvas renderer for the Job Order PDF (draft / final / cancelled, knife sheet). |
-| `app_info.py` | Application metadata: name, version, developer, factory, defaults, history limits, update-check URL. |
+| `app_info.py` | Application metadata: name, version, developer, factory, defaults, history limits, update manifest URL. |
 | `slitra.spec` | PyInstaller spec (onedir, windowed, bundled `logo.png` and `slitra.ico`). |
 | `installer.iss` | Inno Setup script: install layout, icons, upgrade backup and first-install data handling. |
 | `build.bat` | One-command build: PyInstaller → Inno Setup. |
-| `tests/` | pytest suite (`test_stage1.py`, `test_stage2.py`) with shared helpers. |
+| `tests/` | pytest suite (`test_stage1.py`, `test_stage2.py`, `test_update.py`) with shared helpers. |
 
 **Architecture in one line:** the window emits signals and displays view models; the controller owns all business logic and talks to `core`, `reports` and the database. `core.py`, `material_calc.py`, `view_models.py`, `state.py`, `slitra_db.py` and `job_order_pdf.py` have no widget dependencies.
 
@@ -254,21 +255,39 @@ See [`BUILD.txt`](BUILD.txt) for the full build and installer safety rules.
 
 ---
 
-## Auto-Update Check
+## In-App Updates
 
-On startup and every 24 hours, Slitra reads the plain-text file `latest_version.txt` from the `main` branch:
+Slitra checks for a newer release on startup (after 3 seconds) and every 24 hours:
 
+```text
+https://github.com/abdalhamedhahmed/Siltra/releases/latest/download/update.json
 ```
-https://raw.githubusercontent.com/abdalhamedhahmed/Siltra/main/latest_version.txt
-```
 
-- The file must contain the newest version number only (for example `4.1.2`).
-- If it is newer than the running version, the user is told once per version and offered a link to the repository.
-- No network access and no other data is sent; failures are silently ignored.
+The release workflow generates `update.json` on every `v*` tag and publishes it together with `SlitraSetup-<version>.exe` in a GitHub Release. The manifest contains the version, installer URL, installer size and SHA-256 checksum.
+
+When a newer version is found:
+
+1. An in-app **Update Available** prompt shows the new version, release notes and installer size, with **Update Now** and **Later** buttons (offered once per version per session).
+2. **Update Now** opens a progress window with a progress bar while the installer downloads to `%LOCALAPPDATA%\Slitra\updates\` (no admin rights needed for the download). The download can be cancelled before it finishes.
+3. The downloaded EXE is verified against the manifest's size and SHA-256; a mismatch removes the partial file and shows an error while the app keeps working.
+4. Slitra launches the verified installer with `/SILENT /CLOSEAPPLICATIONS /NORESTART /RELAUNCH=1` (elevation via UAC if needed), closes itself, and the installer:
+   - backs up `slitra.db` (+ `-wal` / `-shm`) to `data\backups\` before replacing files (upgrade path),
+   - installs the new version in place using the same AppId,
+   - starts the new `Slitra.exe` again as the original (non-elevated) user.
+
+If Windows cancels the installer launch or the download fails, Slitra stays open and shows the reason so the user can retry later. No network access and no other data is sent; update check failures are silently ignored. The legacy plain-text `latest_version.txt` remains in the repository for older 4.1.1 installations.
 
 ---
 
 ## Release Notes
+
+### v4.2.0
+
+- **In-app updater:** when a newer release is published, Slitra shows an in-app notification with **Update Now** / **Later**. **Update Now** shows a download progress bar, verifies the installer's size and SHA-256 against the release manifest, runs the installer silently, backs up the database, and reopens Slitra automatically with the new version.
+- Release workflow publishes `update.json` and the installer as a GitHub Release on `v*` tags; the app reads `releases/latest/download/update.json`.
+- New `slitra_update.py` module and `tests/test_update.py` (46 tests: version/manifest validation, verified download, cancellation, installer launch, UI progress and flow). Total suite: **110 tests** (107 run + 3 Poppler PDF content tests skipped when Poppler is not installed).
+- `slitra_controller.py`: update check now uses the release manifest and the in-app download/install flow; previous `latest_version.txt` check remains only for older installs.
+- `installer.iss`: after a silent in-app update (`/RELAUNCH=1`), starts the new `Slitra.exe` again as the original user; normal installs keep the "Launch Slitra" option.
 
 ### v4.1.1
 

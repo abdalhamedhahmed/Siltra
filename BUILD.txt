@@ -1,0 +1,121 @@
+SLITRA - BUILD AND INSTALLER SAFETY RULES
+=========================================
+
+Outputs
+-------
+  dist\Slitra\Slitra.exe                  frozen onedir application (PyInstaller)
+  installer_output\SlitraSetup-4.2.0.exe Windows installer (Inno Setup)
+
+Prerequisites
+-------------
+  1. 64-bit Python 3.11+ on Windows (CI uses Python 3.14).
+  2. From the repository root:
+         python -m venv .venv
+         .venv\Scripts\python -m pip install -r requirements.txt
+     requirements.txt includes PySide6, reportlab, pillow, pytest and pyinstaller.
+  3. Inno Setup 6.3+ or 7 installed in a standard Program Files location, or ISCC.exe on PATH.
+     build.bat checks PATH and the usual Inno Setup 6/7 folders.
+
+Build
+-----
+  Run from the repository root:
+      cmd /c "build.bat < nul"
+
+  build.bat:
+    1. Deletes build\, dist\ and installer_output\.
+    2. Runs PyInstaller with slitra.spec (onedir, windowed, entry point launcher.py).
+    3. Runs ISCC.exe on installer.iss.
+    4. Verifies that dist\Slitra\Slitra.exe and installer_output\SlitraSetup-<version>.exe exist.
+
+  The version used for the installer filename comes from latest_version.txt. Keep these in sync
+  when releasing a new version (tests/test_update.py checks app_info.py vs latest_version.txt):
+      app_info.py APP_VERSION
+      latest_version.txt
+      installer.iss MyAppVersion
+      README.md version badge / installer filename / release notes
+
+Tests
+-----
+  The suite uses Qt in offscreen mode and temporary databases; it never opens C:\Slitra\data or
+  %PROGRAMDATA%\Slitra\data.
+      .venv\Scripts\python -m pytest tests\ -v
+  Three PDF content tests use Poppler's pdftotext/pdfinfo; they are skipped automatically when
+  those tools are not on PATH (they are not an app runtime dependency). The GitHub Actions
+  workflow runs the same command.
+
+In-app updater / releases
+-------------------------
+  The running app checks:
+      https://github.com/abdalhamedhahmed/Siltra/releases/latest/download/update.json
+  On every v* tag, .github/workflows/build-installer.yml:
+    1. verifies the tag equals latest_version.txt (v<version>),
+    2. builds and tests the app and installer,
+    3. writes update.json: version, installer_url, sha256 (lowercase hex), size_bytes,
+       published_at, notes,
+    4. publishes a GitHub Release with SlitraSetup-<version>.exe + update.json and marks it latest.
+       The release changelog is taken from the matching "### v<version>" section of README.md.
+
+  Release steps:
+    1. Bump app_info.py APP_VERSION, latest_version.txt, installer.iss MyAppVersion and README.md.
+    2. Commit to main and run the local tests/build.
+    3. Tag the release commit:  git tag v4.2.0  &&  git push origin main --tags
+    4. Wait for the workflow; the release asset update.json + installer is now live.
+
+  In the app the user clicks "Update Now", sees the download progress bar (verified against the
+  manifest SHA-256), then the installer runs silently and restarts Slitra with /RELAUNCH=1.
+  Downloads live in %LOCALAPPDATA%\Slitra\updates\ (old installers are cleaned up automatically).
+  The installer still requires admin (UAC). If UAC is cancelled or the download fails, Slitra
+  stays open and shows an error; nothing is changed.
+
+Installer safety rules (do not weaken these)
+---------------------------------------------
+  1. NEVER change the AppId in installer.iss:
+         {8F4C2E9A-7B31-4D5F-A6C0-1E9D4B8A7301}
+     It is how Windows and Inno Setup recognise an upgrade of the same application.
+
+  2. User data lives outside the installation folder:
+         %PROGRAMDATA%\Slitra\data\slitra.db   (+ -wal / -shm when open)
+         %PROGRAMDATA%\Slitra\data\backups\
+     Never move the database under {app}, and never ship a .db file. installer.iss excludes
+     *.db, *.db-wal, *.db-shm and *.sqlite from the [Files] payload.
+
+  3. Upgrades back up first. On ssInstall (before new binaries are copied) the installer copies
+     slitra.db plus -wal/-shm, when present, to data\backups\slitra_<timestamp>.db*. If the
+     backup cannot be written, setup stops instead of continuing.
+
+  4. First installs never delete leftover data. If %PROGRAMDATA%\Slitra\data already exists
+     without a previous Slitra uninstall entry, it is renamed to data_old_<timestamp> so the
+     fresh installation starts with an empty database. Old folders are never removed.
+
+  5. Uninstall never touches user data. There is no [UninstallDelete] entry for the data folder;
+     uninstalling removes only files installed under {app}.
+
+  6. Upgrading keeps data. Do not add code that resets, overwrites or archives-away the live
+     database during normal startup or upgrade. The app itself keeps verified rotating backups
+     in data\backups\.
+
+  7. Build only from a clean, reviewed tree. build.bat deletes build\, dist\ and installer_output\
+     only; it must never delete user data folders.
+
+Manual installer checks before publishing
+-----------------------------------------
+  [ ] Tests pass: python -m pytest tests\ -v
+  [ ] Build succeeds: cmd /c "build.bat < nul"
+  [ ] Installer exists: installer_output\SlitraSetup-<version>.exe
+  [ ] First install with a leftover data folder renames it to data_old_<timestamp> and starts
+      with a fresh database.
+  [ ] Upgrade from the previous version leaves data\slitra.db intact and writes a timestamped
+      copy to data\backups\.
+  [ ] Uninstall removes the program but keeps %PROGRAMDATA%\Slitra\data.
+
+CI
+--
+  .github/workflows/build-installer.yml runs the tests, builds the EXE and installer on
+  windows-latest, and uploads installer_output\SlitraSetup-*.exe as an artifact on pushes to
+  main, tags v*, and manual workflow_dispatch runs. On v* tags it also creates and publishes
+  the GitHub Release with update.json and the installer (needs contents: write permission).
+
+Notes
+-----
+  The installer is not code-signed in this repository. Windows SmartScreen may warn on first
+  download; sign the installer with a trusted certificate before wide distribution.
