@@ -4,7 +4,7 @@ SLITRA - BUILD AND INSTALLER SAFETY RULES
 Outputs
 -------
   dist\Slitra\Slitra.exe                  frozen onedir application (PyInstaller)
-  installer_output\SlitraSetup-4.2.0.exe Windows installer (Inno Setup)
+  installer_output\SlitraSetup-4.2.1.exe Windows installer (Inno Setup)
 
 Prerequisites
 -------------
@@ -58,7 +58,7 @@ In-app updater / releases
   Release steps:
     1. Bump app_info.py APP_VERSION, latest_version.txt, installer.iss MyAppVersion and README.md.
     2. Commit to main and run the local tests/build.
-    3. Tag the release commit:  git tag v4.2.0  &&  git push origin main --tags
+    3. Tag the release commit:  git tag v4.2.1  &&  git push origin main --tags
     4. Wait for the workflow; the release asset update.json + installer is now live.
 
   In the app the user clicks "Update Now", sees the download progress bar (verified against the
@@ -83,9 +83,9 @@ Installer safety rules (do not weaken these)
      slitra.db plus -wal/-shm, when present, to data\backups\slitra_<timestamp>.db*. If the
      backup cannot be written, setup stops instead of continuing.
 
-  4. First installs never delete leftover data. If %PROGRAMDATA%\Slitra\data already exists
-     without a previous Slitra uninstall entry, it is renamed to data_old_<timestamp> so the
-     fresh installation starts with an empty database. Old folders are never removed.
+  4. First installs never rename or recreate existing data. If %PROGRAMDATA%\Slitra\data
+     already exists, it is left untouched and slitra.db is backed up before installation.
+     Slitra 4.2.1+ can safely recover an old 4.2.0 data_old_<timestamp> database.
 
   5. Uninstall never touches user data. There is no [UninstallDelete] entry for the data folder;
      uninstalling removes only files installed under {app}.
@@ -102,8 +102,8 @@ Manual installer checks before publishing
   [ ] Tests pass: python -m pytest tests\ -v
   [ ] Build succeeds: cmd /c "build.bat < nul"
   [ ] Installer exists: installer_output\SlitraSetup-<version>.exe
-  [ ] First install with a leftover data folder renames it to data_old_<timestamp> and starts
-      with a fresh database.
+  [ ] First install with a leftover data folder keeps the live data folder and never creates a
+      data_old_<timestamp> folder or starts with an empty database.
   [ ] Upgrade from the previous version leaves data\slitra.db intact and writes a timestamped
       copy to data\backups\.
   [ ] Uninstall removes the program but keeps %PROGRAMDATA%\Slitra\data.

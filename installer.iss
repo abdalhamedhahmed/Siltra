@@ -2,7 +2,7 @@
 ; NEVER change MyAppId: it is what lets upgrades replace the previous version while keeping data.
 
 #define MyAppName "Slitra"
-#define MyAppVersion "4.2.0"
+#define MyAppVersion "4.2.1"
 #define MyAppPublisher "Abdalhamed H. Ahmed (ZAT AL-EMAD FACTORY)"
 #define MyAppURL "https://github.com/abdalhamedhahmed/Siltra"
 #define MyAppExeName "Slitra.exe"
@@ -76,9 +76,20 @@ begin
 end;
 
 function IsUpgrade: Boolean;
+var
+  DataDir, InstallDir: String;
 begin
-  { Inno stores the uninstall entry under the AppId + "_is1". }
-  Result := RegKeyExists(HKLM64, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1');
+  DataDir := ExpandConstant('{commonappdata}\Slitra\data');
+  InstallDir := ExpandConstant('{app}');
+
+  { A live database or an existing install directory is an upgrade even if the uninstall
+    registry entry is missing or recorded under the wrong view. Never detect upgrades by
+    the absence of a registry key. }
+  Result :=
+    FileExists(AddBackslash(DataDir) + 'slitra.db') or
+    DirExists(DataDir) or
+    DirExists(InstallDir) or
+    RegKeyExists(HKLM64, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1');
 end;
 
 function BackupDatabase(const DataDir, BackupDir, Stamp: String): Boolean;
@@ -123,7 +134,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  DataRoot, DataDir, BackupDir, OldDir, Stamp: String;
+  DataRoot, DataDir, BackupDir, Stamp: String;
 begin
   if CurStep <> ssInstall then
     Exit;
@@ -132,20 +143,19 @@ begin
   DataDir := AddBackslash(DataRoot) + 'data';
   Stamp := GetTimestamp;
 
-  if IsUpgrade then
+  { Always back up a live database before replacing application files. Data folders are never
+    renamed, moved or recreated by the installer. The application performs schema migrations
+    against the same slitra.db at its permanent location. }
+  if FileExists(AddBackslash(DataDir) + 'slitra.db') then
   begin
-    { Upgrade: back up the existing database BEFORE new binaries are installed. If the backup
-      cannot be written, stop the installation instead of risking factory data. }
     BackupDir := AddBackslash(DataDir) + 'backups';
     if not BackupDatabase(DataDir, BackupDir, Stamp) then
       RaiseException('Setup could not back up the existing Slitra database. Installation stopped to protect your data.');
   end
-  else if DirExists(DataDir) then
+  else if IsUpgrade then
   begin
-    { First install with leftover data: never delete it; rename it so the app starts fresh. }
-    OldDir := AddBackslash(DataRoot) + 'data_old_' + Stamp;
-    if not RenameFile(DataDir, OldDir) then
-      RaiseException(Format('Setup could not rename the leftover data folder "%s" to "%s". Installation stopped to protect your data.', [DataDir, OldDir]));
-    Log('Leftover Slitra data folder renamed to ' + OldDir);
+    { Previous install with no recognized live database: keep it that way. Do not rename the
+      data folder or create an empty replacement database; simply install the application. }
+    Log('Slitra install upgrade detected, but no live slitra.db was present at ' + DataDir);
   end;
 end;

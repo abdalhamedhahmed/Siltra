@@ -1,10 +1,10 @@
 """
-Slitra - Coil Slitting Optimizer v4.2.0
+Slitra - Coil Slitting Optimizer v4.2.1
 ZAT AL-EMAD FACTORY
 """
 
 APP_NAME = "Slitra"
-APP_VERSION = "4.2.0"
+APP_VERSION = "4.2.1"
 FACTORY_NAME = "ZAT AL-EMAD FACTORY"
 
 # Developer / publisher info

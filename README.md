@@ -5,7 +5,7 @@
 <h1 align="center">Slitra — Coil Slitting Optimizer</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-4.2.0-blue" alt="Version 4.2.0">
+  <img src="https://img.shields.io/badge/version-4.2.1-blue" alt="Version 4.2.1">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%2064--bit-lightgrey" alt="Platform: Windows 10/11 64-bit">
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB" alt="Python 3.11+">
   <img src="https://github.com/abdalhamedhahmed/Siltra/actions/workflows/build-installer.yml/badge.svg" alt="Build Windows Installer">
@@ -90,7 +90,7 @@
 
 ## Installation
 
-1. Download **`SlitraSetup-4.2.0.exe`** from the [Releases](../../releases) page.
+1. Download **`SlitraSetup-4.2.1.exe`** from the [Releases](../../releases) page.
 2. Run the installer. Windows will ask for administrator permission.
 3. Launch **Slitra** from the Start Menu or the desktop shortcut.
 
@@ -100,7 +100,7 @@
 
 - Upgrading keeps your data. Before new binaries are installed, the existing database (`slitra.db`, plus `-wal` / `-shm` if present) is backed up to `C:\ProgramData\Slitra\data\backups\`.
 - Uninstalling never removes your data.
-- On a first install, any leftover data folder is renamed to `data_old_<timestamp>` instead of being deleted, so the application starts with a fresh database.
+- On a first install, the installer creates only the normal data folder and never renames or replaces an existing data folder.
 
 ---
 
@@ -180,7 +180,7 @@ The test suite runs the real window and controller against temporary databases (
 .venv\Scripts\python -m pytest tests\ -v
 ```
 
-- **110 tests** cover the calculation engine, input rules, export guards, PDF generation, job orders, inventory/stock transactions, the results model, the in-app updater and the UI flows.
+- **115 tests** cover the calculation engine, input rules, export guards, PDF generation, job orders, inventory/stock transactions, the results model, database recovery/migration and the in-app updater and UI flows.
 - **3 PDF content tests require Poppler's `pdftotext` and `pdfinfo` on `PATH`.** They are skipped automatically when those tools are missing (the GitHub Actions workflow skips them for the same reason).
 
 ---
@@ -208,7 +208,7 @@ The script:
 | Output | Path |
 | --- | --- |
 | Frozen application | `dist\Slitra\Slitra.exe` |
-| Windows installer | `installer_output\SlitraSetup-4.2.0.exe` |
+| Windows installer | `installer_output\SlitraSetup-4.2.1.exe` |
 
 The GitHub Actions workflow **Build Windows Installer** (`.github/workflows/build-installer.yml`) runs the tests, builds the EXE and installer on `windows-latest`, and uploads the installer as an artifact on pushes to `main`, tags `v*`, and manual runs. On a `v*` tag it also creates `update.json` (version, installer URL, SHA-256, size) and publishes a GitHub Release with the installer and `update.json` — that release is what the in-app updater reads. The release changelog comes from the matching `### v<version>` section of this README.
 
@@ -281,11 +281,19 @@ If Windows cancels the installer launch or the download fails, Slitra stays open
 
 ## Release Notes
 
+### v4.2.1
+
+- **Critical data-update fix:** the installer no longer renames an existing `%PROGRAMDATA%\Slitra\data` folder to `data_old_<timestamp>` or creates a replacement empty database. Every update keeps `slitra.db` at the same permanent location and backs it up before installing.
+- **Upgrade detection:** an existing `slitra.db`, data folder, program directory or uninstall entry is treated as an upgrade even when the registry entry is missing.
+- **Automatic recovery for the 4.2.0 installer bug:** on startup 4.2.1 safely detects an intact database accidentally left in `data_old_*`, verifies SQLite integrity, makes a backup of any empty live database, and restores the real database without deleting or renaming the old folder.
+- **Database migration framework:** `SlitraDB._migrate()` now advances `PRAGMA user_version` transactionally and provides forward-only future migrations. Adding a new table, column or backfill in later releases will preserve all existing jobs, stock and history.
+- Existing 4.2.0 databases advance to schema 2 when the application starts. Migration is idempotent and is not rerun when schema 2 is already active.
+
 ### v4.2.0
 
 - **In-app updater:** when a newer release is published, Slitra shows an in-app notification with **Update Now** / **Later**. **Update Now** shows a download progress bar, verifies the installer's size and SHA-256 against the release manifest, runs the installer silently, backs up the database, and reopens Slitra automatically with the new version.
 - Release workflow publishes `update.json` and the installer as a GitHub Release on `v*` tags; the app reads `releases/latest/download/update.json`.
-- New `slitra_update.py` module and `tests/test_update.py` (46 tests: version/manifest validation, verified download, cancellation, installer launch, UI progress and flow). Total suite: **110 tests** (107 run + 3 Poppler PDF content tests skipped when Poppler is not installed).
+- New `slitra_update.py` module and `tests/test_update.py` (46 tests: version/manifest validation, verified download, cancellation, installer launch, UI progress and flow). Total suite: **115 tests** (112 run + 3 Poppler PDF content tests skipped when Poppler is not installed).
 - `slitra_controller.py`: update check now uses the release manifest and the in-app download/install flow; previous `latest_version.txt` check remains only for older installs.
 - `installer.iss`: after a silent in-app update (`/RELAUNCH=1`), starts the new `Slitra.exe` again as the original user; normal installs keep the "Launch Slitra" option.
 

@@ -27,7 +27,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class SlitraDBError(Exception):
@@ -44,6 +44,110 @@ class DuplicateName(SlitraDBError):
 
 def _now():
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _table_count(con, table):
+    try:
+        return con.execute("SELECT count(*) FROM %s" % table).fetchone()[0]
+    except sqlite3.Error:
+        return 0
+
+
+def _database_data_score(path):
+    """Return (integrity_ok, total user-data rows) for a candidate SQLite database."""
+    if not os.path.isfile(path):
+        return False, 0
+    con = None
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % path.replace("\\", "/"), uri=True, timeout=3)
+        row = con.execute("PRAGMA integrity_check").fetchone()
+        if not row or row[0] != "ok":
+            return False, 0
+        score = 0
+        for table in ("consignments", "coils", "calculations", "jobs", "job_coils", "ledger", "events"):
+            score += _table_count(con, table)
+        return True, score
+    except sqlite3.Error:
+        return False, 0
+    finally:
+        if con is not None:
+            con.close()
+
+
+def recover_from_legacy_data_folder(db_path):
+    """Recover a database accidentally moved to a data_old_* folder.
+
+    This does not delete or rename either folder, and never replaces a live database
+    that already contains user data.
+    """
+    db_path = os.path.abspath(db_path)
+    data_dir = os.path.dirname(db_path)
+    data_root = os.path.dirname(data_dir)
+
+    if os.path.basename(data_dir).lower() != "data" or not os.path.isdir(data_root):
+        return False
+
+    live_ok, live_score = _database_data_score(db_path)
+    if live_ok and live_score > 0:
+        return False
+
+    candidates = []
+    try:
+        names = os.listdir(data_root)
+    except OSError:
+        return False
+
+    for name in names:
+        if not name.lower().startswith("data_old_"):
+            continue
+        candidate = os.path.join(data_root, name, "slitra.db")
+        ok, score = _database_data_score(candidate)
+        if ok and score > 0:
+            candidates.append((os.path.getmtime(candidate), score, candidate))
+
+    if not candidates:
+        return False
+
+    candidates.sort(reverse=True)
+    _mtime, _score, candidate = candidates[0]
+    os.makedirs(data_dir, exist_ok=True)
+
+    backup_dir = os.path.join(data_dir, "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    if os.path.isfile(db_path):
+        empty_backup = os.path.join(backup_dir, "pre_recovery_empty_%s.db" % stamp)
+        shutil.copy2(db_path, empty_backup)
+
+    temp_path = os.path.join(data_dir, ".slitra_recovery_%s.db" % stamp)
+    source = destination = None
+    try:
+        source = sqlite3.connect("file:%s?mode=ro" % candidate.replace("\\", "/"), uri=True, timeout=10)
+        destination = sqlite3.connect(temp_path, timeout=10)
+        source.backup(destination)
+        destination.close()
+        destination = None
+        source.close()
+        source = None
+
+        ok, score = _database_data_score(temp_path)
+        if not ok or score <= 0:
+            raise SlitraDBError("recovered database failed integrity or data verification")
+        os.replace(temp_path, db_path)
+        return True
+    except BaseException:
+        try:
+            if os.path.isfile(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
+        raise
+    finally:
+        if destination is not None:
+            destination.close()
+        if source is not None:
+            source.close()
 
 
 def _r3(x):
@@ -183,6 +287,11 @@ class SlitraDB:
         self.backup_dir = backup_dir or os.path.join(os.path.dirname(self.path), "backups")
         self.mirror_dir = mirror_dir
         self.keep_backups = keep_backups
+
+        # Compatibility recovery for the 4.2.0 installer bug. It checks for a real old database,
+        # verifies integrity and does not replace a live database that already contains data.
+        recover_from_legacy_data_folder(self.path)
+
         self.db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -221,7 +330,27 @@ class SlitraDB:
             self.log("db", "database created (schema %d)" % SCHEMA_VERSION)
         elif version > SCHEMA_VERSION:
             raise SlitraDBError("this database is newer (%d) than this program (%d)" % (version, SCHEMA_VERSION))
-        # future versions: if version < 2: apply migration 2 here, never destructive
+
+        # Transactional, forward-only schema migration framework. Add a method such as
+        # _migrate_1_to_2(db) for future releases; it may add tables/columns and backfill rows,
+        # but it must never recreate or clear the live database.
+        elif version < SCHEMA_VERSION:
+            try:
+                self.db.execute("BEGIN IMMEDIATE")
+
+                if version < 2:
+                    # v1 -> v2 is the safe 4.2.1 compatibility repair. There is no schema
+                    # structural change, but existing databases are marked through the same
+                    # transaction framework used by future migrations.
+                    pass
+
+                self.db.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
+                self.db.execute("COMMIT")
+                self.log("db", "database migrated from schema %d to %d" % (version, SCHEMA_VERSION))
+            except BaseException:
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
+                raise
 
     @property
     def schema_version(self):

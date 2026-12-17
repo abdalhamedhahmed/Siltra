@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-slitra_controller.py - Controller for Slitra v4.2.0 (ZAT AL-EMAD FACTORY)
+slitra_controller.py - Controller for Slitra v4.2.1 (ZAT AL-EMAD FACTORY)
 
 This module contains ALL calculation, export, and business logic.
 The window (slitra_window.py) is a pure UI - it emits signals and displays view models.

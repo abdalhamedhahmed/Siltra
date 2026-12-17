@@ -374,7 +374,76 @@ def test_final_job_on_existing_consignment_uses_given_coils(db):
         )
 
 
-# ============================================================ database: backups
+# ============================================================ database: backups and legacy recovery
+def test_schema_v1_migrates_to_v2_without_losing_rows(db):
+    cid = db.add_consignment("KEEP", [_one_coil(weight=123.456)])
+    coil = db.coils(cid)[0]
+    calc = db.save_calculation({"width": 1290}, 1)
+    db.close()
+
+    con = sqlite3.connect(db.path)
+    con.execute("PRAGMA user_version=1")
+    con.commit()
+    con.close()
+
+    reopened = SlitraDB(db.path, auto_backup=False)
+    try:
+        assert reopened.schema_version == slitra_db.SCHEMA_VERSION == 2
+        assert reopened.find_consignment("KEEP") == cid
+        assert reopened.remaining(coil["id"]) == pytest.approx(123.456)
+        assert reopened.calculations()[0]["id"] == calc
+    finally:
+        reopened.close()
+
+
+def test_recovery_restores_database_from_data_old_without_losing_rows(tmp_path):
+    root = tmp_path / "Slitra"
+    live_dir = root / "data"
+    old_dir = root / "data_old_20261217_120000"
+    live_dir.mkdir(parents=True)
+    old_dir.mkdir()
+
+    old = SlitraDB(str(old_dir / "slitra.db"), auto_backup=False)
+    cid = old.add_consignment("RECOVER", [_one_coil(weight=321.0)])
+    coil = old.coils(cid)[0]
+    old.close()
+
+    assert slitra_db.recover_from_legacy_data_folder(str(live_dir / "slitra.db")) is True
+
+    recovered = SlitraDB(str(live_dir / "slitra.db"), auto_backup=False)
+    try:
+        assert recovered.find_consignment("RECOVER") == cid
+        assert recovered.remaining(coil["id"]) == pytest.approx(321.0)
+        assert (live_dir / "backups").is_dir()
+    finally:
+        recovered.close()
+
+
+def test_recovery_never_replaces_a_live_database_with_data(tmp_path):
+    root = tmp_path / "Slitra"
+    live_dir = root / "data"
+    old_dir = root / "data_old_20261217_120000"
+    live_dir.mkdir(parents=True)
+    old_dir.mkdir()
+
+    live = SlitraDB(str(live_dir / "slitra.db"), auto_backup=False)
+    live_id = live.add_consignment("LIVE", [_one_coil(weight=250.0)])
+    live.close()
+
+    old = SlitraDB(str(old_dir / "slitra.db"), auto_backup=False)
+    old.add_consignment("OLD", [_one_coil(weight=100.0)])
+    old.close()
+
+    assert slitra_db.recover_from_legacy_data_folder(str(live_dir / "slitra.db")) is False
+
+    reopened = SlitraDB(str(live_dir / "slitra.db"), auto_backup=False)
+    try:
+        assert reopened.find_consignment("LIVE") == live_id
+        assert reopened.find_consignment("OLD") is None
+    finally:
+        reopened.close()
+
+
 def test_failed_backup_leaves_no_partial_file(db, monkeypatch):
     monkeypatch.setattr(db, "integrity_check", lambda path=None: False)
     with pytest.raises(SlitraDBError, match="integrity"):
@@ -420,7 +489,7 @@ def test_export_pdf_creates_a_valid_pdf_file(tmp_path):
     rd = reports.build_report_data(REPORT_SELECTED, REPORT_PARAMS, job_number="JO-2026-0042",
                                    order_phase="Final Job Order", coil_codes=["HR-1", "HR-2"])
     path = tmp_path / "job.pdf"
-    assert reports.export_pdf(rd, str(path), version="4.2.0") is True
+    assert reports.export_pdf(rd, str(path), version="4.2.1") is True
     data = path.read_bytes()
     assert data.startswith(b"%PDF") and data.rstrip().endswith(b"%%EOF")
     assert len(data) > 10000
@@ -430,7 +499,7 @@ def test_export_draft_pdf_without_job_number(tmp_path):
     rd = reports.build_report_data(REPORT_SELECTED, REPORT_PARAMS, order_phase="Initial Job Order",
                                    coil_codes=["HR-1", "HR-2"])
     path = tmp_path / "draft.pdf"
-    reports.export_pdf(rd, str(path), version="4.2.0")
+    reports.export_pdf(rd, str(path), version="4.2.1")
     assert path.exists() and path.stat().st_size > 10000
 
 
@@ -443,7 +512,7 @@ def final_pdf(tmp_path):
     rd = reports.build_report_data(REPORT_SELECTED, REPORT_PARAMS, job_number="JO-2026-0042",
                                    order_phase="Final Job Order", coil_codes=["HR-1", "HR-2"])
     path = tmp_path / "final.pdf"
-    reports.export_pdf(rd, str(path), version="4.2.0")
+    reports.export_pdf(rd, str(path), version="4.2.1")
     return path
 
 
@@ -582,4 +651,5 @@ def test_results_model_pin_signal_stays_inside_visible_rows(qapp, model, monkeyp
     assert 1 in model.pinned
     model.sort_by(1)
     assert model.shown == 3 and 1 in model.pinned
+
 

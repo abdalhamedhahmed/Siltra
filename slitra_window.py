@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-slitra_window.py - Slitra v4.2.0 main window (ZAT AL-EMAD FACTORY)
+slitra_window.py - Slitra v4.2.1 main window (ZAT AL-EMAD FACTORY)
 
 This is the PRODUCTION window. It contains only the UI layout and widgets.
 All calculation, export, and business logic live in slitra_controller.py.

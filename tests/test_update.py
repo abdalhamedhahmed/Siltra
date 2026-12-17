@@ -1,4 +1,4 @@
-"""In-app update: version parsing, manifest validation, verified download, installer launch and UI flow."""
+﻿"""In-app update: version parsing, manifest validation, verified download, installer launch and UI flow."""
 import hashlib
 import json
 import os
@@ -27,7 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAYLOAD = b"MZ" + b"fake-installer-" * 20000          # > DOWNLOAD_CHUNK
 
 
-def _manifest(version="4.2.0", payload=PAYLOAD, **overrides):
+def _manifest(version="4.2.1", payload=PAYLOAD, **overrides):
     data = {
         "version": version,
         "installer_url": "https://github.com/example/Slitra/releases/download/v%s/SlitraSetup-%s.exe"
@@ -41,7 +41,7 @@ def _manifest(version="4.2.0", payload=PAYLOAD, **overrides):
     return data
 
 
-def _info(base_url=None, payload=PAYLOAD, version="4.2.0", **overrides):
+def _info(base_url=None, payload=PAYLOAD, version="4.2.1", **overrides):
     url = (base_url + "/setup.exe") if base_url else (
         "https://github.com/example/Slitra/releases/download/v%s/SlitraSetup-%s.exe" % (version, version))
     fields = dict(
@@ -99,8 +99,8 @@ def http_server():
 
 # ============================================================ version parsing
 @pytest.mark.parametrize("raw,expected", [
-    ("4.2.0", (4, 2, 0)), ("v4.2", (4, 2, 0)), ("V4", (4, 0, 0)),
-    (" 4.10.1 ", (4, 10, 1)), ("4.2.0.1", (4, 2, 0, 1)),
+    ("4.2.1", (4, 2, 1)), ("v4.2", (4, 2, 0)), ("V4", (4, 0, 0)),
+    (" 4.10.1 ", (4, 10, 1)), ("4.2.1.1", (4, 2, 1, 1)),
 ])
 def test_parse_version_accepts_numeric_versions(raw, expected):
     assert parse_version(raw) == expected
@@ -113,21 +113,21 @@ def test_parse_version_rejects_junk(raw):
 
 def test_version_comparison_is_numeric_not_lexicographic():
     assert slitra_update.is_newer("4.10.0", "4.9.9") is True
-    assert slitra_update.is_newer("4.2", "4.2.0") is False
-    assert slitra_update.is_newer("v4.2.0", "4.1.9") is True
+    assert slitra_update.is_newer("4.2", "4.2.1") is False
+    assert slitra_update.is_newer("v4.2.1", "4.1.9") is True
     assert slitra_update.is_newer("garbage", "4.1.1") is False
 
 
 # ============================================================ manifest validation
 def test_manifest_returns_update_info_only_when_newer():
-    data = _manifest("v4.2.0", notes="  Faster exports  ")
+    data = _manifest("v4.2.1", notes="  Faster exports  ")
     info = update_from_manifest("4.1.1", data)
     assert isinstance(info, UpdateInfo)
-    assert info.version == "4.2.0"
+    assert info.version == "4.2.1"
     assert info.sha256 == hashlib.sha256(PAYLOAD).hexdigest()
     assert info.size_bytes == len(PAYLOAD)
     assert info.notes == "Faster exports"
-    assert update_from_manifest("4.2.0", data) is None
+    assert update_from_manifest("4.2.1", data) is None
     assert update_from_manifest("4.3.0", data) is None
 
 
@@ -155,10 +155,10 @@ def test_manifest_rejects_non_dict():
 
 def test_check_for_update_reads_manifest_over_loopback(http_server):
     base, routes = http_server
-    routes["/update.json"] = json.dumps(_manifest("4.2.0")).encode("utf-8")
+    routes["/update.json"] = json.dumps(_manifest("4.2.1")).encode("utf-8")
     info = check_for_update("4.1.1", base + "/update.json")
-    assert info is not None and info.version == "4.2.0"
-    assert check_for_update("4.2.0", base + "/update.json") is None
+    assert info is not None and info.version == "4.2.1"
+    assert check_for_update("4.2.1", base + "/update.json") is None
 
 
 def test_check_for_update_swallows_nothing_and_wraps_failures(http_server):
@@ -182,12 +182,12 @@ def test_download_verifies_hash_reports_progress_and_cleans_old(http_server, tmp
     seen = []
     info = _info(base)
     path = download_installer(info, dest_dir=str(tmp_path), progress=lambda d, t: seen.append((d, t)))
-    assert path == str(tmp_path / "SlitraSetup-4.2.0.exe")
+    assert path == str(tmp_path / "SlitraSetup-4.2.1.exe")
     assert open(path, "rb").read() == PAYLOAD
     assert seen and seen[-1] == (len(PAYLOAD), len(PAYLOAD))
     assert all(total == len(PAYLOAD) for _done, total in seen)
     assert len(seen) > 1                               # streamed in chunks
-    assert not (tmp_path / "SlitraSetup-4.2.0.exe.part").exists()
+    assert not (tmp_path / "SlitraSetup-4.2.1.exe.part").exists()
     assert not old.exists()                            # older installer cleaned up
 
 
@@ -242,7 +242,7 @@ def test_installer_switches_are_silent_and_relaunch():
 
 
 def test_launch_installer_uses_runas_and_handles_failures(tmp_path, monkeypatch):
-    exe = tmp_path / "SlitraSetup-4.2.0.exe"
+    exe = tmp_path / "SlitraSetup-4.2.1.exe"
     exe.write_bytes(b"MZ")
     seen = {}
 
@@ -498,3 +498,23 @@ def test_installer_relaunches_silently_as_original_user():
     assert "IsSilentRelaunch" in script
     assert "RELAUNCH" in script
     assert "runasoriginaluser" in script
+
+
+def test_installer_never_renames_or_deletes_existing_data_folder():
+    with open(os.path.join(ROOT, "installer.iss"), encoding="utf-8") as fh:
+        script = fh.read()
+    assert "data_old_" not in script
+    assert "RenameFile(DataDir" not in script
+    assert "Always back up a live database before replacing application files" in script
+    assert "Data folders are never" in script
+    assert "renamed, moved or recreated" in script
+    assert "BackupDatabase(DataDir, BackupDir, Stamp)" in script
+
+
+def test_release_version_is_4_2_1_everywhere():
+    assert app_info.APP_VERSION == "4.2.1"
+    with open(os.path.join(ROOT, "latest_version.txt"), encoding="utf-8") as fh:
+        assert fh.read().strip() == "4.2.1"
+    with open(os.path.join(ROOT, "installer.iss"), encoding="utf-8") as fh:
+        assert '#define MyAppVersion "4.2.1"' in fh.read()
+
